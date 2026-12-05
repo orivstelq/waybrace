@@ -166,7 +166,10 @@ Use one OS advisory lock per canonical database path and take it before
 applying migrations or recovering reservations. SQLite's writer lock
 coordinates transactions. The process lock additionally prevents startup
 from recovering a live process's attempts. It needs a trusted, stable path
-on a local filesystem. Read-only operator commands use the same lock and
+on a local filesystem. A dedicated startup connection initializes WAL,
+applies migrations, and recovers before the runtime pool opens on demand.
+This keeps initialization under the startup deadline while the pool uses its
+shorter acquisition timeout. Read-only operator commands use the same lock and
 open SQLite read-only. There is no distributed ownership or live administration.
 
 ## M3 accounting and native evidence

@@ -79,7 +79,7 @@ fn with_zero_ledger(mut configuration: String) -> String {
     } else {
         "['openai','anthropic','ollama']"
     };
-    configuration.push_str(&format!("\n[ledger]\npath='ledger.sqlite3'\ninstance_limit_micro=1000000\nkey_limit_micro=1000000\nzero_cost_targets={targets}\n"));
+    configuration.push_str(&format!("\n[ledger]\npath='ledger.sqlite3'\ninstance_limit_micro=1000000\nkey_limit_micro=1000000\nacquire_ms=1500\noperation_ms=2500\nzero_cost_targets={targets}\n"));
     configuration
 }
 
@@ -1911,7 +1911,7 @@ struct AttemptRow {
 fn priced_legacy(limit: u32) -> String {
     let mut configuration = format!(
         "[gateway.limits]\nmax_output_tokens=10\n\
-         [ledger]\npath='ledger.sqlite3'\ninstance_limit_micro={limit}\nkey_limit_micro={limit}\n"
+         [ledger]\npath='ledger.sqlite3'\ninstance_limit_micro={limit}\nkey_limit_micro={limit}\nacquire_ms=1500\n"
     );
     for model in ["mock-a", "mock-z", "mock-restricted"] {
         writeln!(

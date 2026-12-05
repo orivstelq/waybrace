@@ -4,7 +4,7 @@ pub(crate) mod tests;
 
 use serde::Serialize;
 use sqlx::{
-    ConnectOptions, Sqlite, SqliteConnection, SqlitePool, Transaction,
+    ConnectOptions, Connection, Sqlite, SqliteConnection, SqlitePool, Transaction,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 use std::{
@@ -158,62 +158,50 @@ impl Ledger {
             .row_buffer_size(32)
             .statement_cache_capacity(48)
             .disable_statement_logging();
-        let connect = if read_only {
-            connect
-        } else {
-            connect.journal_mode(SqliteJournalMode::Wal)
-        };
+        if !read_only {
+            // Initialize WAL once under exclusive ownership. Opening later
+            // connections must neither change journal mode nor re-run recovery.
+            let bootstrap = timeout(Duration::from_secs(30), async {
+                let mut connection = connect
+                    .clone()
+                    .journal_mode(SqliteJournalMode::Wal)
+                    .connect()
+                    .await?;
+                let initialized = async {
+                    verify_connection(&mut connection, busy).await?;
+                    MIGRATIONS
+                        .run(&mut connection)
+                        .await
+                        .map_err(|_| Error::Database)?;
+                    Self::recover_connection(&mut connection).await
+                }
+                .await;
+                let closed = connection.close().await;
+                initialized?;
+                closed?;
+                Ok::<_, Error>(())
+            })
+            .await;
+            match bootstrap {
+                Ok(result) => result?,
+                Err(_) => {
+                    // SQLx's SQLite worker may still be winding down after
+                    // cancellation. Keep exclusive ownership until process exit.
+                    std::mem::forget(ownership);
+                    return Err(Error::Timeout);
+                }
+            }
+        }
         let pool = SqlitePoolOptions::new()
             .max_connections(config.connections)
             .acquire_timeout(Duration::from_millis(config.acquire_ms))
-            .after_connect(move |connection, _| {
-                Box::pin(async move {
-                    let wal: String = sqlx::query_scalar("PRAGMA journal_mode")
-                        .fetch_one(&mut *connection)
-                        .await?;
-                    let full: i64 = sqlx::query_scalar("PRAGMA synchronous")
-                        .fetch_one(&mut *connection)
-                        .await?;
-                    let keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
-                        .fetch_one(&mut *connection)
-                        .await?;
-                    let wait: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
-                        .fetch_one(&mut *connection)
-                        .await?;
-                    if wal != "wal"
-                        || full != 2
-                        || keys != 1
-                        || u128::try_from(wait).ok() != Some(busy.as_millis())
-                    {
-                        return Err(sqlx::Error::Protocol("SQLite policy mismatch".into()));
-                    }
-                    Ok(())
-                })
-            })
-            .connect_with(connect)
-            .await?;
-        let ledger = Self {
+            .after_connect(move |connection, _| Box::pin(verify_connection(connection, busy)))
+            .connect_lazy_with(connect);
+        Ok(Self {
             pool,
             _ownership: ownership,
             config,
-        };
-        if read_only {
-            return Ok(ledger);
-        }
-        let startup = timeout(Duration::from_secs(30), async {
-            MIGRATIONS
-                .run(&ledger.pool)
-                .await
-                .map_err(|_| Error::Database)?;
-            ledger.recover().await
         })
-        .await
-        .unwrap_or(Err(Error::Timeout));
-        if let Err(error) = startup {
-            ledger.close().await;
-            return Err(error);
-        }
-        Ok(ledger)
     }
 
     pub(crate) async fn close(self) {
@@ -395,9 +383,15 @@ impl Ledger {
         Ok(())
     }
 
+    #[cfg(test)]
     async fn recover(&self) -> Result<(), Error> {
+        let mut connection = self.pool.acquire().await?;
+        Self::recover_connection(&mut connection).await
+    }
+
+    async fn recover_connection(connection: &mut SqliteConnection) -> Result<(), Error> {
         loop {
-            let mut tx = self.writer().await?;
+            let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
             let batch = sqlx::query_as::<_, (String, String)>(
                 "SELECT id,state FROM attempts WHERE state IN ('reserved','dispatched') LIMIT ?",
             )
@@ -525,6 +519,25 @@ impl Ledger {
         tx.commit().await?;
         Ok(())
     }
+}
+
+async fn verify_connection(
+    connection: &mut SqliteConnection,
+    busy: Duration,
+) -> Result<(), sqlx::Error> {
+    let (wal, full, keys, wait): (String, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT journal_mode FROM pragma_journal_mode),
+                (SELECT synchronous FROM pragma_synchronous),
+                (SELECT foreign_keys FROM pragma_foreign_keys),
+                (SELECT timeout FROM pragma_busy_timeout)",
+    )
+    .fetch_one(connection)
+    .await?;
+    if wal != "wal" || full != 2 || keys != 1 || u128::try_from(wait).ok() != Some(busy.as_millis())
+    {
+        return Err(sqlx::Error::Protocol("SQLite policy mismatch".into()));
+    }
+    Ok(())
 }
 
 async fn exposure(

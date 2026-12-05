@@ -56,6 +56,8 @@ path="test.sqlite3"
 instance_limit_micro={instance}
 key_limit_micro={key}
 busy_ms=75
+acquire_ms=2000
+operation_ms=3000
 [ledger.pricing.legacy.demo]
 revision="test-rates"
 input_per_million=1000000
