@@ -814,14 +814,24 @@ async fn request_slot_is_reclaimed_after_successful_stream() {
 
 #[tokio::test]
 async fn downstream_backpressure_does_not_extend_the_request_deadline() {
-    let server = Gateway::start("[gateway.limits]\nrequests=1\nresponse_bytes=8388608\nframe_bytes=16384\n\
-        [gateway.timeouts]\nconnect_ms=100\nupstream_header_ms=300\nfirst_event_ms=300\nidle_ms=1200\nattempt_ms=1200\nrequest_ms=1200\n").await;
+    // Accepted mock sockets inherit this send buffer. Otherwise Linux can
+    // queue several MiB on the fixture socket alone, concealing backpressure.
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_send_buffer_size(8192).unwrap();
+    socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let mock = socket.listen(1).unwrap();
+    let endpoint = format!("http://{}/v1/chat/completions", mock.local_addr().unwrap());
+    let server = Gateway::launch(mock, None, |address, key| {
+        format!("{}[gateway.limits]\nrequests=1\nresponse_bytes=8388608\nframe_bytes=16384\n\
+            [gateway.timeouts]\nconnect_ms=100\nupstream_header_ms=300\nfirst_event_ms=300\nidle_ms=1600\nattempt_ms=1600\nrequest_ms=1600\n",
+            configuration(address, &endpoint, key))
+    }).await;
     let mut client = raw_chat(&server, true).await;
     let (mut upstream, _) = server.upstream().await;
     sse_start(&mut upstream).await;
     wire_chunk(&mut upstream, TEXT).await.unwrap();
     assert!(raw_headers(&mut client).await.starts_with("HTTP/1.1 200"));
-    let content = "a".repeat(8192);
+    let content = "a".repeat(10_000);
     let event = format!(
         "data: {}\n\n",
         json!({"choices":[{"index":0,"delta":{"content":content},"finish_reason":null}]})
@@ -832,8 +842,11 @@ async fn downstream_backpressure_does_not_extend_the_request_deadline() {
         }
         Ok::<_, std::io::Error>(())
     };
-    let result = timeout(Duration::from_millis(400), writing).await;
-    assert!(result.is_err(), "mock experienced downstream backpressure");
+    let result = timeout(Duration::from_millis(450), writing).await;
+    assert!(
+        result.is_err(),
+        "writing must stall with the downstream client unread, got {result:?}"
+    );
     assert_error(
         server
             .models()
@@ -845,7 +858,9 @@ async fn downstream_backpressure_does_not_extend_the_request_deadline() {
         "capacity_exhausted",
     )
     .await;
-    assert_socket_closed(&mut upstream).await;
+    timeout(Duration::from_secs(2), assert_socket_closed(&mut upstream))
+        .await
+        .expect("the attempt deadline closes the backpressured upstream");
     server.wait_for_capacity().await;
     drop(client);
 }
