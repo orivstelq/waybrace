@@ -1,0 +1,5 @@
+/target/
+/waybrace.toml
+/.env
+/.env.*
+.DS_Store
