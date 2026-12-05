@@ -23,19 +23,22 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::json;
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    sync::{Semaphore, watch},
     task::JoinSet,
     time::{Instant, sleep_until, timeout, timeout_at},
 };
 use tower::ServiceExt;
 
 use crate::{
+    admission::{Key, RequestPermits},
     api_error::ApiError,
     auth::authenticate,
     chat::ChatRequest,
-    config::{GatewayConfig, KeyConfig, Timeouts, ValidatedConfig},
-    openai::{OpenAi, RequestContext, StreamDeadline},
-    transport::{Transport, TransportError, has_media_type},
+    config::{AliasConfig, GatewayConfig, Timeouts, ValidatedConfig},
+    downstream::{RequestContext, StreamDeadline},
+    failure::FailureKind,
+    routing::Routing,
+    transport::{TransportError, has_media_type},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -57,9 +60,9 @@ pub(crate) enum ServeError {
 }
 
 struct Gateway {
-    openai: OpenAi,
-    models: BTreeMap<String, String>,
-    keys: BTreeMap<String, KeyConfig>,
+    routing: Routing,
+    models: BTreeMap<String, AliasConfig>,
+    keys: BTreeMap<String, Key>,
     capacity: Arc<Semaphore>,
     id_prefix: u128,
     request_count: AtomicU64,
@@ -69,27 +72,24 @@ struct Gateway {
 #[derive(Clone)]
 struct RequestScope {
     context: RequestContext,
-    permit: Arc<OnceLock<OwnedSemaphorePermit>>,
+    permit: Arc<OnceLock<RequestPermits>>,
+    shutdown: watch::Receiver<bool>,
 }
 
 impl Gateway {
     fn new(config: GatewayConfig) -> Result<Self, ServeError> {
-        let transport = Transport::new(
-            config.endpoint,
-            &config.credential_env,
-            config.limits,
-            config.timeouts,
-        )?;
+        let routing = Routing::new(&config)?;
+        let now = Instant::now();
         let mut id_seed = [0; 16];
         getrandom::fill(&mut id_seed).map_err(|_| ServeError::Random)?;
         Ok(Self {
-            openai: OpenAi {
-                transport,
-                limits: config.limits,
-                timeouts: config.timeouts,
-            },
+            routing,
             models: config.models,
-            keys: config.keys,
+            keys: config
+                .keys
+                .into_iter()
+                .map(|(id, key)| (id, Key::new(key, now)))
+                .collect(),
             capacity: Arc::new(Semaphore::new(config.limits.requests)),
             id_prefix: u128::from_ne_bytes(id_seed),
             request_count: AtomicU64::new(0),
@@ -97,26 +97,20 @@ impl Gateway {
         })
     }
 
-    fn authorize<'a>(
-        &'a self,
-        request: &Request,
-        scope: &RequestScope,
-    ) -> Result<&'a KeyConfig, ApiError> {
-        let key = authenticate(request.headers(), &self.keys).ok_or(ApiError::Unauthorized)?;
-        let permit = self
-            .capacity
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| ApiError::Capacity)?;
-        scope.permit.set(permit).map_err(|_| ApiError::Capacity)?;
-        Ok(key)
+    fn authenticate<'a>(&'a self, request: &Request) -> Result<&'a Key, ApiError> {
+        authenticate(request.headers(), &self.keys).ok_or(ApiError::Unauthorized)
+    }
+
+    fn admit(&self, key: &Key, scope: &RequestScope) -> Result<(), ApiError> {
+        let permits = key.admit(&self.capacity, Instant::now())?;
+        scope.permit.set(permits).map_err(|_| ApiError::Internal)
     }
 
     fn request_context(&self) -> RequestContext {
         let index = self.request_count.fetch_add(1, Ordering::Relaxed);
         RequestContext {
             request_id: format!("wb-{:032x}-{index:016x}", self.id_prefix),
-            deadline: Instant::now() + self.openai.timeouts.request,
+            deadline: Instant::now() + self.routing.timeouts.request,
             created: unix_seconds(),
         }
     }
@@ -133,8 +127,9 @@ async fn models(
     Extension(scope): Extension<RequestScope>,
     request: Request,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let key = gateway.authorize(&request, &scope)?;
-    let models: Vec<_> = key.aliases.iter().map(|alias| json!({
+    let key = gateway.authenticate(&request)?;
+    gateway.admit(key, &scope)?;
+    let models: Vec<_> = key.config.aliases.iter().map(|alias| json!({
         "id": alias, "object": "model", "created": gateway.model_created, "owned_by": "waybrace"
     })).collect();
     Ok(Json(json!({"object": "list", "data": models})))
@@ -145,11 +140,11 @@ async fn chat(
     Extension(scope): Extension<RequestScope>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    let key = gateway.authorize(&request, &scope)?;
+    let key = gateway.authenticate(&request)?;
     if !has_media_type(request.headers(), "application/json") {
         return Err(ApiError::InvalidRequest);
     }
-    let limits = gateway.openai.limits;
+    let limits = gateway.routing.limits;
     let body = timeout_at(
         scope.context.deadline,
         to_bytes(request.into_body(), limits.request_bytes),
@@ -168,19 +163,34 @@ async fn chat(
     })?;
     let request: ChatRequest =
         serde_json::from_slice(&body).map_err(|_| ApiError::InvalidRequest)?;
-    let max_tokens = request.output_tokens(limits)?;
-    let model = gateway
+    let alias = gateway
         .models
         .get(&request.model)
         .ok_or(ApiError::UnknownModel)?;
-    if !key.aliases.contains(&request.model) {
+    if !key.config.aliases.contains(&request.model) {
         return Err(ApiError::Forbidden);
     }
+    let max_tokens = request.output_tokens(alias)?;
+    if !gateway
+        .routing
+        .compatible(alias, &request)
+        .map_err(FailureKind::public)?
+    {
+        return Err(ApiError::InvalidRequest);
+    }
     drop(body);
+    gateway.admit(key, &scope)?;
     gateway
-        .openai
-        .chat(request, model, max_tokens, &scope.context)
+        .routing
+        .response(
+            alias,
+            &request,
+            max_tokens,
+            &scope.context,
+            scope.shutdown.clone(),
+        )
         .await
+        .map_err(FailureKind::public)
 }
 
 async fn connection(
@@ -189,13 +199,15 @@ async fn connection(
     gateway: Arc<Gateway>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let timeouts = gateway.openai.timeouts;
+    let timeouts = gateway.routing.timeouts;
     // The connection keeps its own reference until Hyper has flushed or dropped
     // the body and the socket, including when downstream stops reading.
     let permit = Arc::new(OnceLock::new());
     let request_permit = permit.clone();
     let (expiry, expires) = watch::channel(None);
+    let service_shutdown = shutdown.clone();
     let service = service_fn(move |request| {
+        let shutdown = service_shutdown.clone();
         let router = router.clone();
         let request_permit = request_permit.clone();
         let expiry = expiry.clone();
@@ -207,6 +219,7 @@ async fn connection(
             request.extensions_mut().insert(RequestScope {
                 context,
                 permit: request_permit,
+                shutdown,
             });
             let mut response = router.oneshot(request).await?;
             if let Some(deadline) = response.extensions_mut().remove::<StreamDeadline>() {
@@ -294,8 +307,8 @@ async fn serve_bound(
     address: SocketAddr,
     gateway: Arc<Gateway>,
 ) -> Result<(), ServeError> {
-    let timeouts = gateway.openai.timeouts;
-    let ingress = gateway.openai.limits.ingress;
+    let timeouts = gateway.routing.timeouts;
+    let ingress = gateway.routing.limits.ingress;
     let router = Router::new()
         .route(
             "/v1/models",

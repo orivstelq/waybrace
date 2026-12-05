@@ -113,3 +113,41 @@ The dependency policy permits BSD-3-Clause for Axum's router dependency
 and the constant-time comparison library. The two transitive `syn`
 versions arise from incompatible derive dependencies and remain visible
 as a Cargo Deny warning.
+
+## M2 provider boundary
+
+Use enum dispatch for OpenAI, Anthropic, and Ollama over one bounded
+Reqwest client. Resolve credentials while building the configured targets.
+Adapters accept a validated chat request and produce normalized text,
+a finish reason, and typed usage evidence. The downstream encoder owns
+the client completion identity and protocol. Anthropic named SSE events
+and Ollama NDJSON use the same byte and deadline bounds as OpenAI.
+
+Use the provider contracts for [Anthropic streaming](https://platform.claude.com/docs/en/build-with-claude/streaming),
+[Ollama chat](https://docs.ollama.com/api/chat), and
+[Ollama streaming](https://docs.ollama.com/api/streaming). The development
+transport accepts one exact native path per protocol on literal loopback.
+M2 does not dial public providers.
+
+## M2 routing state and ownership
+
+Normalize legacy configuration to a one-target route with one attempt.
+Named targets and ordered route arrays enable fallback without a schema
+version change. Duplicate routes for a target are rejected so changing
+models cannot bypass target caps or its breaker.
+
+Give each dispatch an ordinal within its logical request and retain its
+configured target and typed outcome while the route runs. Policy evaluation
+takes explicit time and availability. The asynchronous executor owns the
+target permit and breaker admission. Before commitment it may advance only
+after the current local upstream response has been dropped. After commitment
+the selected body owns the attempt. Classified upstream failures drive the
+breaker. An unfinished drop is inconclusive, including a watchdog tearing
+down a backpressured client. The in-memory history is bounded by the total
+attempt cap and provides a boundary for durable admission in M3.
+
+Keep a semaphore per configured key and target. Use a short synchronous
+mutex for each token bucket and breaker state. Committing a successful
+terminal sequence or taking the attempt guard's drop path applies a single
+outcome for its breaker generation. No task or permit is retained while
+waiting to retry. M2 uses the existing dependencies and lockfile.

@@ -8,6 +8,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::provider::ProviderKind;
+
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 const SCHEMA_VERSION: i64 = 1;
 const DEFAULT_LISTENER: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080));
@@ -28,8 +30,10 @@ pub(crate) struct ValidatedConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GatewaySettings {
-    mock: MockSettings,
-    models: BTreeMap<String, String>,
+    mock: Option<MockSettings>,
+    targets: Option<BTreeMap<String, TargetSettings>>,
+    models: BTreeMap<String, ModelSettings>,
+    routing: Option<RoutingPolicy>,
     keys: BTreeMap<String, KeySettings>,
     #[serde(default)]
     limits: Limits,
@@ -49,12 +53,123 @@ struct MockSettings {
 struct KeySettings {
     sha256: String,
     aliases: Vec<String>,
+    #[serde(default = "default_key_rate")]
+    rate_per_second: u32,
+    #[serde(default = "default_key_rate")]
+    burst: u32,
+    concurrency: Option<usize>,
+}
+
+fn default_key_rate() -> u32 {
+    1_000
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TargetSettings {
+    kind: ProviderKind,
+    endpoint: String,
+    credential_env: Option<String>,
+    #[serde(default = "one_attempt")]
+    attempts: u8,
+    concurrency: Option<usize>,
+    #[serde(default)]
+    breaker: BreakerConfig,
+}
+
+fn one_attempt() -> u8 {
+    1
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ModelSettings {
+    Legacy(String),
+    Routed(AliasSettings),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AliasSettings {
+    routes: Vec<RouteSettings>,
+    max_input_bytes: Option<usize>,
+    max_output_tokens: Option<u32>,
+    max_messages: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteSettings {
+    target: String,
+    model: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TargetId(pub(crate) usize);
+
+pub(crate) struct Route {
+    pub(crate) target: TargetId,
+    pub(crate) model: String,
+}
+
+pub(crate) struct AliasConfig {
+    pub(crate) routes: Vec<Route>,
+    pub(crate) max_input_bytes: usize,
+    pub(crate) max_output_tokens: u32,
+    pub(crate) max_messages: usize,
+}
+
+pub(crate) struct TargetConfig {
+    pub(crate) kind: ProviderKind,
+    pub(crate) endpoint: reqwest::Url,
+    pub(crate) credential_env: Option<String>,
+    pub(crate) attempts: u8,
+    pub(crate) concurrency: usize,
+    pub(crate) breaker: BreakerConfig,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct RoutingPolicy {
+    pub(crate) max_attempts: u8,
+    #[serde(deserialize_with = "milliseconds", rename = "initial_delay_ms")]
+    pub(crate) initial_delay: Duration,
+    #[serde(deserialize_with = "milliseconds", rename = "max_delay_ms")]
+    pub(crate) max_delay: Duration,
+}
+impl Default for RoutingPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 4,
+            initial_delay: Duration::from_millis(50),
+            max_delay: Duration::from_secs(1),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct BreakerConfig {
+    pub(crate) window: usize,
+    pub(crate) threshold: usize,
+    #[serde(deserialize_with = "milliseconds", rename = "cooldown_ms")]
+    pub(crate) cooldown: Duration,
+}
+
+impl Default for BreakerConfig {
+    fn default() -> Self {
+        Self {
+            window: 10,
+            threshold: 5,
+            cooldown: Duration::from_secs(5),
+        }
+    }
 }
 
 pub(crate) struct GatewayConfig {
-    pub(crate) endpoint: reqwest::Url,
-    pub(crate) credential_env: String,
-    pub(crate) models: BTreeMap<String, String>,
+    pub(crate) targets: Vec<TargetConfig>,
+    pub(crate) models: BTreeMap<String, AliasConfig>,
+    pub(crate) routing: RoutingPolicy,
     pub(crate) keys: BTreeMap<String, KeyConfig>,
     pub(crate) limits: Limits,
     pub(crate) timeouts: Timeouts,
@@ -63,6 +178,9 @@ pub(crate) struct GatewayConfig {
 pub(crate) struct KeyConfig {
     pub(crate) digest: [u8; 32],
     pub(crate) aliases: BTreeSet<String>,
+    pub(crate) rate_per_second: u32,
+    pub(crate) burst: u32,
+    pub(crate) concurrency: usize,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -208,6 +326,12 @@ pub(crate) enum ConfigError {
     InvalidModels,
     #[error("Configure between 1 and 64 distinct key IDs and digests with valid alias references.")]
     InvalidKeys,
+    #[error(
+        "Configure either the legacy mock or 1–64 named provider targets with valid native endpoints and limits."
+    )]
+    InvalidTargets,
+    #[error("Gateway routing limits or retry delays are out of range or contradictory.")]
+    InvalidRouting,
     #[error("Gateway size or concurrency limits are out of range or contradictory.")]
     InvalidLimits,
     #[error("Gateway timeouts are out of range or contradictory.")]
@@ -237,6 +361,8 @@ impl ConfigError {
             Self::InvalidCredentialReference => "config_invalid_credential_reference",
             Self::InvalidModels => "config_invalid_models",
             Self::InvalidKeys => "config_invalid_keys",
+            Self::InvalidTargets => "config_invalid_targets",
+            Self::InvalidRouting => "config_invalid_routing",
             Self::InvalidLimits => "config_invalid_limits",
             Self::InvalidTimeouts => "config_invalid_timeouts",
         }
@@ -318,39 +444,110 @@ pub(crate) fn decode_hex_32(input: &str) -> Option<[u8; 32]> {
     Some(result)
 }
 
+fn mock_endpoint(input: &str, kind: ProviderKind, listener: SocketAddr) -> Option<reqwest::Url> {
+    let path = kind.path();
+    let address = input
+        .strip_prefix("http://")?
+        .strip_suffix(path)
+        .and_then(loopback_socket)
+        .filter(|&address| address != listener)?;
+    reqwest::Url::parse(&format!("http://{address}{path}")).ok()
+}
+
+fn env_name(env: &str) -> bool {
+    env.len() <= 128
+        && env
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && env
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
 impl GatewaySettings {
     fn validate(self, listener: SocketAddr) -> Result<GatewayConfig, ConfigError> {
-        const CHAT_PATH: &str = "/v1/chat/completions";
-        let address = self
-            .mock
-            .endpoint
-            .strip_prefix("http://")
-            .and_then(|value| value.strip_suffix(CHAT_PATH))
-            .and_then(loopback_socket)
-            .filter(|&address| address != listener)
-            .ok_or(ConfigError::InvalidMockEndpoint)?;
-        let endpoint = reqwest::Url::parse(&format!("http://{address}{CHAT_PATH}"))
-            .map_err(|_| ConfigError::InvalidMockEndpoint)?;
-        let env = &self.mock.credential_env;
-        if env.len() > 128
-            || !env
-                .bytes()
-                .next()
-                .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
-            || !env
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        {
-            return Err(ConfigError::InvalidCredentialReference);
-        }
-        if !(1..=64).contains(&self.models.len())
-            || self
-                .models
-                .iter()
-                .any(|(alias, model)| !identifier(alias, 64) || !identifier(model, 128))
-        {
+        self.limits.validate()?;
+        self.timeouts.validate()?;
+        let (targets, target_ids, routing, legacy) = match (self.mock, self.targets, self.routing) {
+            (Some(mock), None, None) => {
+                let endpoint = mock_endpoint(&mock.endpoint, ProviderKind::OpenAi, listener)
+                    .ok_or(ConfigError::InvalidMockEndpoint)?;
+                if !env_name(&mock.credential_env) {
+                    return Err(ConfigError::InvalidCredentialReference);
+                }
+                let config = TargetConfig {
+                    kind: ProviderKind::OpenAi,
+                    endpoint,
+                    credential_env: Some(mock.credential_env),
+                    attempts: 1,
+                    concurrency: self.limits.requests,
+                    breaker: BreakerConfig::default(),
+                };
+                (
+                    vec![config],
+                    BTreeMap::new(),
+                    RoutingPolicy {
+                        max_attempts: 1,
+                        ..RoutingPolicy::default()
+                    },
+                    true,
+                )
+            }
+            (None, Some(settings), routing) if (1..=64).contains(&settings.len()) => {
+                let routing = routing.unwrap_or_default();
+                if !(1..=16).contains(&routing.max_attempts)
+                    || routing.initial_delay.is_zero()
+                    || routing.initial_delay > routing.max_delay
+                    || routing.max_delay > Duration::from_secs(30)
+                    || routing.max_delay >= self.timeouts.request
+                {
+                    return Err(ConfigError::InvalidRouting);
+                }
+                let mut targets = Vec::with_capacity(settings.len());
+                let mut ids = BTreeMap::new();
+                let mut endpoints = BTreeSet::new();
+                for (name, target) in settings {
+                    if !identifier(&name, 64) {
+                        return Err(ConfigError::InvalidTargets);
+                    }
+                    let config =
+                        target.validate(listener, self.limits.requests, routing.max_attempts)?;
+                    if !endpoints.insert(config.endpoint.clone()) {
+                        return Err(ConfigError::InvalidTargets);
+                    }
+                    ids.insert(name, TargetId(targets.len()));
+                    targets.push(config);
+                }
+                (targets, ids, routing, false)
+            }
+            _ => return Err(ConfigError::InvalidTargets),
+        };
+
+        if !(1..=64).contains(&self.models.len()) {
             return Err(ConfigError::InvalidModels);
         }
+        let mut models = BTreeMap::new();
+        for (alias, settings) in self.models {
+            if !identifier(&alias, 64) {
+                return Err(ConfigError::InvalidModels);
+            }
+            let settings = match (legacy, settings) {
+                (true, ModelSettings::Legacy(model)) => AliasSettings {
+                    routes: vec![RouteSettings {
+                        target: String::new(),
+                        model,
+                    }],
+                    max_input_bytes: None,
+                    max_output_tokens: None,
+                    max_messages: None,
+                },
+                (false, ModelSettings::Routed(settings)) => settings,
+                _ => return Err(ConfigError::InvalidModels),
+            };
+            models.insert(alias, settings.validate(&target_ids, legacy, self.limits)?);
+        }
+
         if !(1..=64).contains(&self.keys.len()) {
             return Err(ConfigError::InvalidKeys);
         }
@@ -360,25 +557,129 @@ impl GatewaySettings {
             let digest = decode_hex_32(&key.sha256).ok_or(ConfigError::InvalidKeys)?;
             let alias_count = key.aliases.len();
             let aliases: BTreeSet<_> = key.aliases.into_iter().collect();
+            let concurrency = key.concurrency.unwrap_or(self.limits.requests);
             if !identifier(&id, 64)
                 || !digests.insert(digest)
                 || aliases.is_empty()
                 || aliases.len() != alias_count
-                || aliases.iter().any(|alias| !self.models.contains_key(alias))
+                || aliases.iter().any(|alias| !models.contains_key(alias))
+                || !(1..=10_000).contains(&key.rate_per_second)
+                || !(1..=10_000).contains(&key.burst)
+                || !(1..=self.limits.requests).contains(&concurrency)
             {
                 return Err(ConfigError::InvalidKeys);
             }
-            keys.insert(id, KeyConfig { digest, aliases });
+            keys.insert(
+                id,
+                KeyConfig {
+                    digest,
+                    aliases,
+                    concurrency,
+                    rate_per_second: key.rate_per_second,
+                    burst: key.burst,
+                },
+            );
         }
-        self.limits.validate()?;
-        self.timeouts.validate()?;
+
         Ok(GatewayConfig {
-            endpoint,
-            credential_env: self.mock.credential_env,
-            models: self.models,
+            targets,
+            models,
+            routing,
             keys,
             limits: self.limits,
             timeouts: self.timeouts,
+        })
+    }
+}
+
+impl TargetSettings {
+    fn validate(
+        self,
+        listener: SocketAddr,
+        global: usize,
+        total_attempts: u8,
+    ) -> Result<TargetConfig, ConfigError> {
+        let endpoint = mock_endpoint(&self.endpoint, self.kind, listener)
+            .ok_or(ConfigError::InvalidTargets)?;
+        match (
+            self.kind.credential_prefix(),
+            self.credential_env.as_deref(),
+        ) {
+            (Some(_), Some(env)) if env_name(env) => {}
+            (None, None) => {}
+            _ => return Err(ConfigError::InvalidCredentialReference),
+        }
+        let concurrency = self.concurrency.unwrap_or(global);
+        if !(1..=total_attempts.min(8)).contains(&self.attempts)
+            || !(1..=global).contains(&concurrency)
+            || !(1..=128).contains(&self.breaker.window)
+            || !(1..=self.breaker.window).contains(&self.breaker.threshold)
+            || self.breaker.cooldown.is_zero()
+            || self.breaker.cooldown > Duration::from_secs(120)
+        {
+            return Err(ConfigError::InvalidTargets);
+        }
+        Ok(TargetConfig {
+            kind: self.kind,
+            endpoint,
+            credential_env: self.credential_env,
+            attempts: self.attempts,
+            concurrency,
+            breaker: self.breaker,
+        })
+    }
+}
+
+impl AliasSettings {
+    fn validate(
+        self,
+        targets: &BTreeMap<String, TargetId>,
+        legacy: bool,
+        limits: Limits,
+    ) -> Result<AliasConfig, ConfigError> {
+        let max_input_bytes = self.max_input_bytes.unwrap_or(limits.request_bytes);
+        let max_output_tokens = self.max_output_tokens.unwrap_or(limits.max_output_tokens);
+        let max_messages = self.max_messages.unwrap_or(limits.messages);
+        if !(1..=16).contains(&self.routes.len())
+            || !(1..=limits.request_bytes).contains(&max_input_bytes)
+            || !(1..=limits.max_output_tokens).contains(&max_output_tokens)
+            || !(1..=limits.messages).contains(&max_messages)
+        {
+            return Err(ConfigError::InvalidModels);
+        }
+        let mut used = BTreeSet::new();
+        let mut routes = Vec::with_capacity(self.routes.len());
+        for entry in self.routes {
+            let target = if legacy {
+                TargetId(0)
+            } else {
+                *targets
+                    .get(&entry.target)
+                    .ok_or(ConfigError::InvalidModels)?
+            };
+            let valid_model = if legacy {
+                identifier(&entry.model, 128)
+            } else {
+                !entry.model.is_empty()
+                    && entry.model.len() <= 128
+                    && entry
+                        .model
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_.:-/".contains(&byte))
+            };
+            if !valid_model || !used.insert(target.0) {
+                return Err(ConfigError::InvalidModels);
+            }
+            routes.push(Route {
+                target,
+                model: entry.model,
+            });
+        }
+        Ok(AliasConfig {
+            routes,
+            max_input_bytes,
+            max_output_tokens,
+            max_messages,
         })
     }
 }
@@ -388,6 +689,17 @@ mod tests {
     use super::*;
 
     const EXAMPLE: &str = include_str!("../waybrace.example.toml");
+    const LEGACY: &str = r#"
+        version=1
+        [gateway.mock]
+        endpoint="http://127.0.0.1:18081/v1/chat/completions"
+        credential_env="WAYBRACE_MOCK_TOKEN"
+        [gateway.models]
+        demo="mock-text"
+        [gateway.keys.local]
+        sha256="0000000000000000000000000000000000000000000000000000000000000000"
+        aliases=["demo"]
+    "#;
 
     fn parse_listener(source: &str) -> Result<SocketAddr, ConfigError> {
         parse(source).map(|config| config.listener)
@@ -468,8 +780,8 @@ mod tests {
     fn validates_example_gateway_and_uses_finite_defaults() {
         let parsed = parse(EXAMPLE).unwrap();
         let gateway = parsed.gateway.unwrap();
-        assert_eq!(gateway.endpoint.host_str(), Some("127.0.0.1"));
-        assert_eq!(gateway.models["demo"], "mock-text");
+        assert_eq!(gateway.targets[0].endpoint.host_str(), Some("127.0.0.1"));
+        assert_eq!(gateway.models["demo"].routes[0].model, "mock-text");
         assert!(gateway.keys["local"].aliases.contains("demo"));
         assert_eq!(gateway.limits.request_bytes, 64 * 1024);
         assert_eq!(gateway.limits.requests, 16);
@@ -478,7 +790,7 @@ mod tests {
 
     #[test]
     fn rejects_bad_key_references_duplicate_digests_and_unknown_fields() {
-        let bad_reference = EXAMPLE.replace("aliases = [\"demo\"]", "aliases = [\"absent\"]");
+        let bad_reference = LEGACY.replace("aliases=[\"demo\"]", "aliases=[\"absent\"]");
         let duplicate = format!(
             "{EXAMPLE}\n[gateway.keys.second]\nsha256 = '{}'\naliases = ['demo']\n",
             "0".repeat(64),
@@ -510,10 +822,83 @@ mod tests {
                 Err(ConfigError::InvalidTimeouts)
             ));
         }
-        let own_listener = EXAMPLE.replace("127.0.0.1:18081", "127.0.0.1:8080");
+        let own_listener = LEGACY.replace("127.0.0.1:18081", "127.0.0.1:8080");
         assert!(matches!(
             parse(&own_listener),
             Err(ConfigError::InvalidMockEndpoint)
+        ));
+    }
+    #[test]
+    fn legacy_configuration_preserves_one_target_and_one_attempt() {
+        let gateway = parse(LEGACY).unwrap().gateway.unwrap();
+        assert_eq!(gateway.targets.len(), 1);
+        assert_eq!(gateway.targets[0].kind, ProviderKind::OpenAi);
+        assert_eq!(gateway.targets[0].attempts, 1);
+        assert_eq!(gateway.routing.max_attempts, 1);
+        assert_eq!(gateway.models["demo"].routes[0].model, "mock-text");
+    }
+
+    #[test]
+    fn rejects_unknown_duplicate_empty_and_mixed_routes() {
+        for document in [
+            EXAMPLE.replace("target = \"openai\"", "target = \"missing\""),
+            EXAMPLE.replace(
+                "target = \"ollama\", model = \"mock-ollama\"",
+                "target = \"openai\", model = \"mock-ollama\"",
+            ),
+            EXAMPLE.replace(
+                "routes = [{ target = \"ollama\", model = \"mock-ollama\" }]",
+                "routes = []",
+            ),
+        ] {
+            assert!(matches!(parse(&document), Err(ConfigError::InvalidModels)));
+        }
+        let mixed = format!(
+            "{EXAMPLE}\n[gateway.mock]\nendpoint='http://127.0.0.1:1/v1/chat/completions'\ncredential_env='MOCK'\n"
+        );
+        assert!(matches!(parse(&mixed), Err(ConfigError::InvalidTargets)));
+    }
+
+    #[test]
+    fn requires_native_loopback_paths_matching_credentials_and_finite_policies() {
+        for endpoint in [
+            "http://localhost:18081/v1/messages",
+            "http://192.0.2.1:18081/v1/messages",
+            "https://127.0.0.1:18081/v1/messages",
+            "http://127.0.0.1:18081/api/chat",
+            "http://127.0.0.1:18081/v1/messages?key=sentinel",
+            "http://127.0.0.1:8080/v1/messages",
+        ] {
+            let document = EXAMPLE.replace("http://127.0.0.1:18081/v1/messages", endpoint);
+            assert!(matches!(parse(&document), Err(ConfigError::InvalidTargets)));
+        }
+        for document in [
+            EXAMPLE.replace("credential_env = \"WAYBRACE_ANTHROPIC_MOCK_TOKEN\"", ""),
+            EXAMPLE.replace(
+                "kind = \"ollama\"",
+                "kind = \"ollama\"\ncredential_env='DISALLOWED'",
+            ),
+        ] {
+            assert!(matches!(
+                parse(&document),
+                Err(ConfigError::InvalidCredentialReference)
+            ));
+        }
+        for document in [
+            EXAMPLE.replace("attempts = 2","attempts = 5"),
+            EXAMPLE.replace("attempts = 2","attempts = 2\nconcurrency=300"),
+            EXAMPLE.replace("[gateway.targets.anthropic]","[gateway.targets.openai.breaker]\nwindow=2\nthreshold=3\n[gateway.targets.anthropic]"),
+        ]{
+            assert!(matches!(parse(&document),Err(ConfigError::InvalidTargets)));
+        }
+        let unsupported = EXAMPLE.replace("kind = \"ollama\"", "kind = \"other\"");
+        assert!(matches!(
+            parse(&unsupported),
+            Err(ConfigError::InvalidDocument { .. })
+        ));
+        assert!(matches!(
+            parse(&EXAMPLE.replace("max_delay_ms = 1000", "max_delay_ms = 2")),
+            Err(ConfigError::InvalidRouting)
         ));
     }
 }

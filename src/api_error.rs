@@ -29,6 +29,12 @@ pub(crate) enum ApiError {
     UpstreamTimeout,
     #[error("Gateway request capacity is exhausted.")]
     Capacity,
+    #[error("Gateway credential concurrency capacity is exhausted.")]
+    KeyCapacity,
+    #[error("Gateway credential rate limit is exhausted.")]
+    RateLimited(u64),
+    #[error("An internal gateway error occurred.")]
+    Internal,
 }
 
 impl IntoResponse for ApiError {
@@ -47,6 +53,9 @@ impl IntoResponse for ApiError {
             Self::UpstreamUnavailable => (S::SERVICE_UNAVAILABLE, "upstream_unavailable"),
             Self::UpstreamTimeout => (S::GATEWAY_TIMEOUT, "upstream_timeout"),
             Self::Capacity => (S::SERVICE_UNAVAILABLE, "capacity_exhausted"),
+            Self::KeyCapacity => (S::TOO_MANY_REQUESTS, "key_capacity_exhausted"),
+            Self::RateLimited(_) => (S::TOO_MANY_REQUESTS, "rate_limit_exhausted"),
+            Self::Internal => (S::INTERNAL_SERVER_ERROR, "internal_error"),
         };
         let error_type = if status.is_client_error() {
             "invalid_request_error"
@@ -65,6 +74,11 @@ impl IntoResponse for ApiError {
                 header::WWW_AUTHENTICATE,
                 header::HeaderValue::from_static("Bearer"),
             );
+        }
+        if let Self::RateLimited(seconds) = self
+            && let Ok(value) = header::HeaderValue::from_str(&seconds.to_string())
+        {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
         }
         response
     }

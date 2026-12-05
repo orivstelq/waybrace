@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{api_error::ApiError, config::Limits};
+use crate::{api_error::ApiError, config::AliasConfig};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,24 +20,30 @@ fn present_token_count<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Message {
-    role: Role,
-    content: String,
+    pub(crate) role: Role,
+    pub(crate) content: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum Role {
+pub(crate) enum Role {
     System,
     User,
     Assistant,
 }
 
 impl ChatRequest {
-    pub(crate) fn output_tokens(&self, limits: Limits) -> Result<u32, ApiError> {
-        let max_tokens = self.max_tokens.unwrap_or(limits.max_output_tokens);
+    pub(crate) fn output_tokens(&self, alias: &AliasConfig) -> Result<u32, ApiError> {
+        let max_tokens = self.max_tokens.unwrap_or(alias.max_output_tokens);
         if self.model.is_empty()
-            || self.messages.len() > limits.messages
-            || !(1..=limits.max_output_tokens).contains(&max_tokens)
+            || self.messages.len() > alias.max_messages
+            || !(1..=alias.max_output_tokens).contains(&max_tokens)
+            || self
+                .messages
+                .iter()
+                .map(|message| message.content.len())
+                .sum::<usize>()
+                > alias.max_input_bytes
         {
             return Err(ApiError::InvalidRequest);
         }

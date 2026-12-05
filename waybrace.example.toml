@@ -1,15 +1,46 @@
-# Omit listener to use the default shown below.
 version = 1
 listener = "127.0.0.1:8080"
 
-[gateway.mock]
+[gateway.routing]
+max_attempts = 4
+initial_delay_ms = 50
+max_delay_ms = 1000
+
+[gateway.targets.openai]
+kind = "openai"
 endpoint = "http://127.0.0.1:18081/v1/chat/completions"
 credential_env = "WAYBRACE_MOCK_TOKEN"
+attempts = 2
 
-[gateway.models]
-demo = "mock-text"
+[gateway.targets.anthropic]
+kind = "anthropic"
+endpoint = "http://127.0.0.1:18081/v1/messages"
+credential_env = "WAYBRACE_ANTHROPIC_MOCK_TOKEN"
+
+[gateway.targets.ollama]
+kind = "ollama"
+endpoint = "http://127.0.0.1:18081/api/chat"
+
+[gateway.models.demo]
+routes = [
+    { target = "openai", model = "mock-text" },
+    { target = "anthropic", model = "mock-claude" },
+    { target = "ollama", model = "mock-ollama" },
+]
+
+[gateway.models.anthropic-demo]
+routes = [{ target = "anthropic", model = "mock-claude" }]
+
+[gateway.models.ollama-demo]
+routes = [{ target = "ollama", model = "mock-ollama" }]
+
+[gateway.models.fallback-demo]
+routes = [
+    { target = "openai", model = "mock-unavailable" },
+    { target = "anthropic", model = "mock-claude" },
+]
 
 [gateway.keys.local]
-# Replace this placeholder using the offline provisioning procedure in README.md.
+# Replace the placeholder through the offline provisioning procedure in README.md.
 sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
-aliases = ["demo"]
+aliases = ["demo", "anthropic-demo", "ollama-demo", "fallback-demo"]

@@ -66,21 +66,28 @@ fn configuration(address: SocketAddr, upstream: &str, gateway_token: &str) -> St
 impl Gateway {
     async fn start(settings: &str) -> Self {
         let mock = listener().await;
+        let endpoint = format!("http://{}/v1/chat/completions", mock.local_addr().unwrap());
+        Self::launch(mock, None, |address, gateway_token| {
+            format!(
+                "{}{settings}",
+                configuration(address, &endpoint, gateway_token)
+            )
+        })
+        .await
+    }
+
+    async fn launch(
+        mock: TcpListener,
+        anthropic_token: Option<&str>,
+        configure: impl FnOnce(SocketAddr, &str) -> String,
+    ) -> Self {
         let address_reservation = listener().await;
         let address = address_reservation.local_addr().unwrap();
-        let endpoint = format!("http://{}/v1/chat/completions", mock.local_addr().unwrap());
         let gateway_token = token("wb_dev_");
         let mock_token = token("wb_mock_");
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("gateway.toml");
-        std::fs::write(
-            &path,
-            format!(
-                "{}{settings}",
-                configuration(address, &endpoint, &gateway_token)
-            ),
-        )
-        .unwrap();
+        std::fs::write(&path, configure(address, &gateway_token)).unwrap();
         let mut command = executable();
         command
             .arg("serve")
@@ -88,6 +95,9 @@ impl Gateway {
             .arg(&path)
             .env("WB_TEST_MOCK_TOKEN", &mock_token)
             .env("TOKIO_WORKER_THREADS", "2");
+        if let Some(token) = anthropic_token {
+            command.env("WB_TEST_ANTHROPIC_TOKEN", token);
+        }
         // Any accidental use of an inherited proxy sends the request to a closed
         // port on this fixture's own listener, rather than to the mock.
         let proxy = format!("http://{address}");
@@ -135,34 +145,7 @@ impl Gateway {
     }
 
     async fn upstream(&self) -> (TcpStream, Value) {
-        let (stream, _) = timeout(WAIT, self.mock.accept()).await.unwrap().unwrap();
-        let mut stream = BufReader::new(stream);
-        let (headers, body) = timeout(WAIT, async {
-            let mut headers = String::new();
-            loop {
-                let mut line = String::new();
-                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
-                if line == "\r\n" {
-                    break;
-                }
-                headers.push_str(&line);
-            }
-            let mut body = vec![
-                0;
-                headers
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse().unwrap())
-                    })
-                    .unwrap()
-            ];
-            stream.read_exact(&mut body).await.unwrap();
-            (headers, body)
-        })
-        .await
-        .unwrap();
+        let (stream, headers, body) = read_mock(&self.mock).await;
         assert!(headers.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
         assert!(
             headers
@@ -171,7 +154,7 @@ impl Gateway {
         );
         assert!(!headers.contains(&self.gateway_token));
         assert!(!headers.contains("x-test-client-header:"));
-        (stream.into_inner(), serde_json::from_slice(&body).unwrap())
+        (stream, body)
     }
 
     async fn no_upstream_request(&self) {
@@ -211,6 +194,42 @@ impl Gateway {
             .unwrap();
         assert!(status.success());
     }
+}
+
+async fn read_mock(listener: &TcpListener) -> (TcpStream, String, Value) {
+    let (stream, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+    let mut stream = BufReader::new(stream);
+    let (headers, body) = timeout(WAIT, async {
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            headers.push_str(&line);
+        }
+        let mut body = vec![
+            0;
+            headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().unwrap())
+                })
+                .unwrap()
+        ];
+        stream.read_exact(&mut body).await.unwrap();
+        (headers, body)
+    })
+    .await
+    .unwrap();
+    (
+        stream.into_inner(),
+        headers,
+        serde_json::from_slice(&body).unwrap(),
+    )
 }
 
 fn chat_input(stream: bool) -> Value {
@@ -949,4 +968,806 @@ async fn static_validation_blocks_external_egress_and_serve_rejects_wrong_mock_s
             .await
             .is_err()
     );
+}
+
+struct RoutedOptions<'a> {
+    open_attempts: u8,
+    open_concurrency: usize,
+    threshold: usize,
+    cooldown_ms: u64,
+    retry_ms: u64,
+    max_delay_ms: u64,
+    key_burst: u32,
+    key_rate: u32,
+    key_concurrency: usize,
+    extra: &'a str,
+}
+
+impl Default for RoutedOptions<'_> {
+    fn default() -> Self {
+        Self {
+            open_attempts: 2,
+            open_concurrency: 4,
+            threshold: 5,
+            cooldown_ms: 1000,
+            retry_ms: 35,
+            max_delay_ms: 1200,
+            key_burst: 1000,
+            key_rate: 1000,
+            key_concurrency: 8,
+            extra: "",
+        }
+    }
+}
+
+struct Routed {
+    gateway: Gateway,
+    anthropic: TcpListener,
+    ollama: TcpListener,
+    anthropic_token: String,
+}
+
+impl Routed {
+    async fn start(options: RoutedOptions<'_>) -> Self {
+        let open = listener().await;
+        let anthropic = listener().await;
+        let ollama = listener().await;
+        let addresses = [
+            open.local_addr().unwrap(),
+            anthropic.local_addr().unwrap(),
+            ollama.local_addr().unwrap(),
+        ];
+        let anthropic_token = token("wb_anthropic_");
+        let gateway=Gateway::launch(open,Some(&anthropic_token), |address, key| {
+            let [open,anthropic,ollama]=addresses;
+            format!("version=1\nlistener='{address}'\n
+                [gateway.routing]
+                max_attempts=4
+                initial_delay_ms={}
+                max_delay_ms={}
+                [gateway.targets.openai]
+                kind='openai'
+                endpoint='http://{open}/v1/chat/completions'
+                credential_env='WB_TEST_MOCK_TOKEN'
+                attempts={}
+                concurrency={}
+                [gateway.targets.openai.breaker]
+                window=10
+                threshold={}
+                cooldown_ms={}
+                [gateway.targets.anthropic]
+                kind='anthropic'
+                endpoint='http://{anthropic}/v1/messages'
+                credential_env='WB_TEST_ANTHROPIC_TOKEN'
+                [gateway.targets.ollama]
+                kind='ollama'
+                endpoint='http://{ollama}/api/chat'
+                [gateway.models.a-chat]
+                routes=[{{target='openai',model='mock-a'}},{{target='anthropic',model='mock-anth'}},{{target='ollama',model='mock-ollama'}}]
+                max_output_tokens=24
+                max_input_bytes=128
+                [gateway.models.open-only]
+                routes=[{{target='openai',model='mock-open'}}]
+                [gateway.models.anth-only]
+                routes=[{{target='anthropic',model='mock-anth'}}]
+                [gateway.models.ollama-only]
+                routes=[{{target='ollama',model='mock-ollama'}}]
+                [gateway.keys.dev]
+                sha256='{}'
+                aliases=['a-chat','anth-only','ollama-only','open-only']
+                burst={}
+                rate_per_second={}
+                concurrency={}
+                {}
+            ",options.retry_ms,options.max_delay_ms,options.open_attempts,options.open_concurrency,
+              options.threshold,options.cooldown_ms,digest(key),options.key_burst,options.key_rate,
+              options.key_concurrency,options.extra)
+        }).await;
+        Self {
+            gateway,
+            anthropic,
+            ollama,
+            anthropic_token,
+        }
+    }
+
+    fn call(&self, value: Value) -> tokio::task::JoinHandle<Result<Response, reqwest::Error>> {
+        tokio::spawn(self.gateway.chat(value).send())
+    }
+
+    async fn anth(&self) -> (TcpStream, Value) {
+        let (socket, headers, body) = read_mock(&self.anthropic).await;
+        assert!(headers.starts_with("POST /v1/messages HTTP/1.1\r\n"));
+        assert!(
+            headers
+                .lines()
+                .any(|line| line == "anthropic-version: 2023-06-01")
+        );
+        assert!(
+            headers
+                .lines()
+                .any(|line| line == format!("x-api-key: {}", self.anthropic_token))
+        );
+        assert!(!headers.contains("authorization:"));
+        assert!(!headers.contains(&self.gateway.gateway_token));
+        (socket, body)
+    }
+
+    async fn ollama(&self) -> (TcpStream, Value) {
+        let (socket, headers, body) = read_mock(&self.ollama).await;
+        assert!(headers.starts_with("POST /api/chat HTTP/1.1\r\n"));
+        assert!(!headers.contains("authorization:"));
+        assert!(!headers.contains("x-api-key:"));
+        assert!(!headers.contains(&self.gateway.gateway_token));
+        (socket, body)
+    }
+
+    async fn no_more(&self) {
+        let attempt = async {
+            tokio::select! {
+                result=self.gateway.mock.accept()=>result,
+                result=self.anthropic.accept()=>result,
+                result=self.ollama.accept()=>result,
+            }
+        };
+        assert!(
+            timeout(Duration::from_millis(75), attempt).await.is_err(),
+            "unexpected additional upstream dispatch"
+        );
+    }
+}
+
+fn routed_input(model: &str, stream: bool) -> Value {
+    let mut input = chat_input(stream);
+    input["model"] = json!(model);
+    input
+}
+
+async fn send_open(socket: &mut TcpStream) {
+    http_reply(
+        socket,
+        "200 OK",
+        "application/json",
+        upstream_completion(Some(usage())).to_string().as_bytes(),
+    )
+    .await;
+}
+
+async fn send_anth(socket: &mut TcpStream) {
+    http_reply(socket,"200 OK","application/json",br#"{"role":"assistant","content":[{"type":"text","text":"anthropic reply"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"cache_read_input_tokens":3,"cache_creation_input_tokens":4,"output_tokens":7}}"#).await;
+}
+
+async fn assert_completion(response: Response, model: &str, text: &str) -> Value {
+    assert_eq!(response.status(), StatusCode::OK);
+    let id = request_id(&response);
+    let value: Value = response.json().await.unwrap();
+    assert_eq!(value["id"], format!("chatcmpl-{id}"));
+    assert_eq!(value["model"], model);
+    assert_eq!(value["choices"][0]["message"]["content"], text);
+    value
+}
+
+async fn anth_event(socket: &mut TcpStream, event: Value) {
+    wire_chunk(
+        socket,
+        format!(
+            "event: {}\ndata: {event}\n\n",
+            event["type"].as_str().unwrap()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+}
+
+async fn finish_anth(socket: &mut TcpStream) {
+    for event in [
+        json!({"type":"ping"}),
+        json!({"type":"message_start","message":{"role":"assistant","content":[],"usage":{"input_tokens":2,"cache_read_input_tokens":3,"cache_creation_input_tokens":4,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"anthropic reply"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}),
+        json!({"type":"message_stop"}),
+    ] {
+        anth_event(socket, event).await;
+    }
+}
+
+async fn stream_body(response: Response, expected_model: &str) -> Vec<Value> {
+    assert_eq!(response.status(), StatusCode::OK);
+    let id = request_id(&response);
+    let body = response.text().await.unwrap();
+    assert!(body.ends_with("data: [DONE]\n\n"));
+    let chunks = body
+        .split("\n\n")
+        .filter_map(|part| {
+            let data = part.strip_prefix("data: ")?;
+            (data != "[DONE]").then(|| serde_json::from_str::<Value>(data).unwrap())
+        })
+        .collect::<Vec<_>>();
+    for chunk in &chunks {
+        assert_eq!(chunk["id"], format!("chatcmpl-{id}"));
+        assert_eq!(chunk["model"], expected_model);
+    }
+    chunks
+}
+
+#[tokio::test]
+async fn m2_primary_success_contacts_only_openai() {
+    let fixture = Routed::start(Default::default()).await;
+    let call = fixture.call(routed_input("a-chat", false));
+    let (mut socket, request) = fixture.gateway.upstream().await;
+    assert_eq!(request["model"], "mock-a");
+    assert_eq!(request["max_tokens"], 24);
+    send_open(&mut socket).await;
+    assert_completion(call.await.unwrap().unwrap(), "a-chat", "local reply").await;
+    fixture.no_more().await;
+}
+
+#[tokio::test]
+async fn m2_anthropic_ollama_translation_and_normalization_in_both_modes() {
+    let fixture = Routed::start(Default::default()).await;
+    for streaming in [false, true] {
+        let mut input = routed_input("anth-only", streaming);
+        input["messages"] = json!([{"role":"system","content":"first"},{"role":"system","content":"second"},{"role":"user","content":"test"}]);
+        input["max_tokens"] = json!(18);
+        let call = fixture.call(input);
+        let (mut socket, request) = fixture.anth().await;
+        assert_eq!(request["model"], "mock-anth");
+        assert_eq!(request["stream"], streaming);
+        assert_eq!(request["max_tokens"], 18);
+        assert_eq!(
+            request["system"],
+            json!([{"type":"text","text":"first"},{"type":"text","text":"second"}])
+        );
+        assert_eq!(
+            request["messages"],
+            json!([{"role":"user","content":"test"}])
+        );
+        if streaming {
+            sse_start(&mut socket).await;
+            finish_anth(&mut socket).await;
+            let chunks = stream_body(call.await.unwrap().unwrap(), "anth-only").await;
+            assert_eq!(
+                chunks[0]["choices"][0]["delta"]["content"],
+                "anthropic reply"
+            );
+            assert_eq!(chunks[1]["choices"][0]["finish_reason"], "stop");
+            assert_eq!(
+                chunks[2]["usage"],
+                json!({"prompt_tokens":9,"completion_tokens":7,"total_tokens":16})
+            );
+        } else {
+            send_anth(&mut socket).await;
+            let value =
+                assert_completion(call.await.unwrap().unwrap(), "anth-only", "anthropic reply")
+                    .await;
+            assert_eq!(value["usage"]["total_tokens"], 16);
+        }
+    }
+    for streaming in [false, true] {
+        let mut input = routed_input("ollama-only", streaming);
+        input["max_tokens"] = json!(19);
+        let call = fixture.call(input);
+        let (mut socket, request) = fixture.ollama().await;
+        assert_eq!(request["model"], "mock-ollama");
+        assert_eq!(request["stream"], streaming);
+        assert_eq!(request["think"], false);
+        assert_eq!(request["options"]["num_predict"], 19);
+        if streaming {
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await.unwrap();
+            wire_chunk(
+                &mut socket,
+                b"\r\n{\"message\":{\"role\":\"assistant\",\"content\":\"caf\xc3",
+            )
+            .await
+            .unwrap();
+            wire_chunk(&mut socket,b"\xa9\"},\"done\":false}\r\n{\"done\":true,\"done_reason\":\"length\",\"prompt_eval_count\":8,\"eval_count\":9}\n").await.unwrap();
+            let chunks = stream_body(call.await.unwrap().unwrap(), "ollama-only").await;
+            assert_eq!(chunks[0]["choices"][0]["delta"]["content"], "café");
+            assert_eq!(chunks[1]["choices"][0]["finish_reason"], "length");
+            assert_eq!(chunks[2]["usage"]["total_tokens"], 17);
+        } else {
+            http_reply(&mut socket,"200 OK","application/json",br#"{"message":{"role":"assistant","content":"ollama reply"},"done":true,"done_reason":"stop","prompt_eval_count":8,"eval_count":9}"#).await;
+            let value =
+                assert_completion(call.await.unwrap().unwrap(), "ollama-only", "ollama reply")
+                    .await;
+            assert_eq!(value["usage"]["total_tokens"], 17);
+        }
+    }
+    fixture.no_more().await;
+}
+
+#[tokio::test]
+async fn m2_incompatible_input_output_and_alias_size_fail_before_any_dispatch() {
+    let fixture = Routed::start(Default::default()).await;
+    for input in [
+        json!({"model":"a-chat","messages":[{"role":"user","content":"test"},{"role":"assistant","content":"prefill"}]}),
+        json!({"model":"a-chat","messages":[{"role":"user","content":"x".repeat(129)}]}),
+        json!({"model":"a-chat","messages":[{"role":"user","content":"test"}],"max_tokens":25}),
+    ] {
+        assert_error(
+            fixture.call(input).await.unwrap().unwrap(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )
+        .await;
+    }
+    fixture.no_more().await;
+}
+
+async fn throttle(socket: &mut TcpStream) {
+    socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+}
+
+#[tokio::test]
+async fn m2_retry_after_retries_primary_once_and_keeps_fallback_idle() {
+    let fixture = Routed::start(Default::default()).await;
+    let call = fixture.call(routed_input("a-chat", false));
+    let (mut socket, _) = fixture.gateway.upstream().await;
+    let started = Instant::now();
+    throttle(&mut socket).await;
+    assert_socket_closed(&mut socket).await;
+    let (mut retry, _) = fixture.gateway.upstream().await;
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    send_open(&mut retry).await;
+    assert_completion(call.await.unwrap().unwrap(), "a-chat", "local reply").await;
+    fixture.no_more().await;
+}
+
+#[tokio::test]
+async fn m2_exhausted_primary_retries_fall_back_in_order() {
+    let fixture = Routed::start(Default::default()).await;
+    let call = fixture.call(routed_input("a-chat", false));
+    for _ in 0..2 {
+        let (mut socket, _) = fixture.gateway.upstream().await;
+        http_reply(
+            &mut socket,
+            "503 Service Unavailable",
+            "application/json",
+            PROVIDER_DIAGNOSTIC.as_bytes(),
+        )
+        .await;
+        assert_socket_closed(&mut socket).await;
+    }
+    let (mut secondary, _) = fixture.anth().await;
+    send_anth(&mut secondary).await;
+    assert_completion(call.await.unwrap().unwrap(), "a-chat", "anthropic reply").await;
+    fixture.no_more().await;
+}
+
+#[tokio::test]
+async fn m2_precommit_sse_failure_falls_back_but_postcommit_failure_never_does() {
+    let fixture = Routed::start(Default::default()).await;
+    let call = fixture.call(routed_input("a-chat", true));
+    let (mut first, _) = fixture.gateway.upstream().await;
+    sse_start(&mut first).await;
+    wire_chunk(&mut first, b"data: {broken}\n\n").await.unwrap();
+    let (mut next, _) = fixture.anth().await;
+    assert_socket_closed(&mut first).await;
+    sse_start(&mut next).await;
+    finish_anth(&mut next).await;
+    assert_eq!(
+        stream_body(call.await.unwrap().unwrap(), "a-chat").await[0]["choices"][0]["delta"]["content"],
+        "anthropic reply"
+    );
+    fixture.no_more().await;
+
+    let call = fixture.call(routed_input("a-chat", true));
+    let (mut first, _) = fixture.gateway.upstream().await;
+    sse_start(&mut first).await;
+    wire_chunk(&mut first, TEXT).await.unwrap();
+    let mut response = call.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let first_chunk = response.chunk().await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&first_chunk).contains("hello"));
+    wire_chunk(&mut first, b"data: {broken}\n\n").await.unwrap();
+    assert!(response.chunk().await.is_err());
+    assert_socket_closed(&mut first).await;
+    fixture.no_more().await;
+}
+
+#[tokio::test]
+async fn m2_all_unavailable_stops_with_sanitized_last_failure_and_exact_dispatches() {
+    let fixture = Routed::start(Default::default()).await;
+    let call = fixture.call(routed_input("a-chat", false));
+    for _ in 0..2 {
+        let (mut socket, _) = fixture.gateway.upstream().await;
+        http_reply(
+            &mut socket,
+            "500 Internal Server Error",
+            "application/json",
+            PROVIDER_DIAGNOSTIC.as_bytes(),
+        )
+        .await;
+    }
+    let (mut secondary, _) = fixture.anth().await;
+    http_reply(
+        &mut secondary,
+        "401 Unauthorized",
+        "application/json",
+        PROVIDER_DIAGNOSTIC.as_bytes(),
+    )
+    .await;
+    let (mut last, _) = fixture.ollama().await;
+    http_reply(
+        &mut last,
+        "400 Bad Request",
+        "application/json",
+        PROVIDER_DIAGNOSTIC.as_bytes(),
+    )
+    .await;
+    assert_error(
+        call.await.unwrap().unwrap(),
+        StatusCode::BAD_GATEWAY,
+        "upstream_response",
+    )
+    .await;
+    fixture.no_more().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m2_breaker_skips_open_targets_and_allows_one_concurrent_probe() {
+    let fixture = Routed::start(RoutedOptions {
+        threshold: 1,
+        open_attempts: 1,
+        cooldown_ms: 700,
+        ..Default::default()
+    })
+    .await;
+    let failing = fixture.call(routed_input("open-only", false));
+    let (mut first, _) = fixture.gateway.upstream().await;
+    http_reply(
+        &mut first,
+        "503 Service Unavailable",
+        "application/json",
+        b"",
+    )
+    .await;
+    assert_error(
+        failing.await.unwrap().unwrap(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "upstream_unavailable",
+    )
+    .await;
+    let opened = Instant::now();
+
+    let call = fixture.call(routed_input("a-chat", false));
+    let (mut secondary, _) = fixture.anth().await;
+    send_anth(&mut secondary).await;
+    assert_completion(call.await.unwrap().unwrap(), "a-chat", "anthropic reply").await;
+    fixture.no_more().await;
+
+    tokio::time::sleep_until(opened + Duration::from_millis(700)).await;
+    let calls = (0..4)
+        .map(|_| fixture.call(routed_input("a-chat", false)))
+        .collect::<Vec<_>>();
+    let (mut probe, _) = fixture.gateway.upstream().await;
+    for _ in 0..3 {
+        let (mut fallback, _) = fixture.anth().await;
+        send_anth(&mut fallback).await;
+    }
+    fixture.no_more().await;
+    send_open(&mut probe).await;
+    let mut primary = 0;
+    let mut secondary = 0;
+    for call in calls {
+        let body: Value = call.await.unwrap().unwrap().json().await.unwrap();
+        match body["choices"][0]["message"]["content"].as_str().unwrap() {
+            "local reply" => primary += 1,
+            "anthropic reply" => secondary += 1,
+            _ => panic!("unexpected completion"),
+        }
+    }
+    assert_eq!((primary, secondary), (1, 3));
+    let recovery = fixture.call(routed_input("a-chat", false));
+    let (mut socket, _) = fixture.gateway.upstream().await;
+    send_open(&mut socket).await;
+    assert_completion(recovery.await.unwrap().unwrap(), "a-chat", "local reply").await;
+    fixture.no_more().await;
+}
+
+#[tokio::test]
+async fn m2_stale_inflight_outcome_cannot_reopen_recovered_generation() {
+    let fixture = Routed::start(RoutedOptions {
+        threshold: 1,
+        open_attempts: 1,
+        cooldown_ms: 120,
+        ..Default::default()
+    })
+    .await;
+    let stale = fixture.call(routed_input("open-only", false));
+    let (mut old, _) = fixture.gateway.upstream().await;
+    let opener = fixture.call(routed_input("open-only", false));
+    let (mut socket, _) = fixture.gateway.upstream().await;
+    http_reply(
+        &mut socket,
+        "503 Service Unavailable",
+        "application/json",
+        b"",
+    )
+    .await;
+    assert_eq!(
+        opener.await.unwrap().unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let opened = Instant::now();
+    tokio::time::sleep_until(opened + Duration::from_millis(120)).await;
+    let recovery = fixture.call(routed_input("open-only", false));
+    let (mut probe, _) = fixture.gateway.upstream().await;
+    send_open(&mut probe).await;
+    assert_completion(recovery.await.unwrap().unwrap(), "open-only", "local reply").await;
+    http_reply(&mut old, "503 Service Unavailable", "application/json", b"").await;
+    assert_eq!(
+        stale.await.unwrap().unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let verify = fixture.call(routed_input("open-only", false));
+    let (mut socket, _) = fixture.gateway.upstream().await;
+    send_open(&mut socket).await;
+    assert_completion(verify.await.unwrap().unwrap(), "open-only", "local reply").await;
+    fixture.no_more().await;
+}
+
+#[tokio::test]
+async fn m2_disconnect_during_retry_delay_starts_no_retry_or_fallback() {
+    let fixture = Routed::start(Default::default()).await;
+    let client = raw_chat(&fixture.gateway, false).await;
+    let (mut socket, _) = fixture.gateway.upstream().await;
+    throttle(&mut socket).await;
+    assert_socket_closed(&mut socket).await;
+    drop(client);
+    assert!(
+        timeout(Duration::from_millis(1150), fixture.gateway.mock.accept())
+            .await
+            .is_err()
+    );
+    fixture.no_more().await;
+}
+
+#[tokio::test]
+async fn m2_per_key_rate_is_charged_once_and_shared_with_discovery() {
+    let fixture = Routed::start(RoutedOptions {
+        key_burst: 1,
+        key_rate: 1,
+        ..Default::default()
+    })
+    .await;
+    let bad = fixture
+        .call(routed_input("unknown", false))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::NOT_FOUND);
+    let call = fixture.call(routed_input("a-chat", false));
+    let (mut first, _) = fixture.gateway.upstream().await;
+    http_reply(
+        &mut first,
+        "503 Service Unavailable",
+        "application/json",
+        b"",
+    )
+    .await;
+    let (mut retry, _) = fixture.gateway.upstream().await;
+    send_open(&mut retry).await;
+    assert_completion(call.await.unwrap().unwrap(), "a-chat", "local reply").await;
+    let denied = fixture
+        .gateway
+        .models()
+        .bearer_auth(&fixture.gateway.gateway_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.headers()["retry-after"], "1");
+    assert_error(
+        denied,
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limit_exhausted",
+    )
+    .await;
+    assert_error(
+        fixture
+            .call(routed_input("a-chat", false))
+            .await
+            .unwrap()
+            .unwrap(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limit_exhausted",
+    )
+    .await;
+    fixture.no_more().await;
+}
+
+#[tokio::test]
+async fn m2_per_key_concurrency_retains_request_and_target_permit_until_disconnect() {
+    let fixture = Routed::start(RoutedOptions {
+        key_concurrency: 1,
+        open_concurrency: 1,
+        ..Default::default()
+    })
+    .await;
+    let mut client = raw_chat(&fixture.gateway, false).await;
+    let (mut first, _) = fixture.gateway.upstream().await;
+    sse_start(&mut first).await;
+    wire_chunk(&mut first, TEXT).await.unwrap();
+    assert!(raw_headers(&mut client).await.starts_with("HTTP/1.1 200"));
+    assert_error(
+        fixture
+            .call(routed_input("a-chat", false))
+            .await
+            .unwrap()
+            .unwrap(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "key_capacity_exhausted",
+    )
+    .await;
+    fixture.no_more().await;
+    drop(client);
+    assert_socket_closed(&mut first).await;
+    timeout(WAIT, async {
+        loop {
+            let response = fixture
+                .gateway
+                .models()
+                .bearer_auth(&fixture.gateway.gateway_token)
+                .send()
+                .await
+                .unwrap();
+            if response.status() == StatusCode::OK {
+                break;
+            }
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let call = fixture.call(routed_input("a-chat", false));
+    let (mut socket, _) = fixture.gateway.upstream().await;
+    send_open(&mut socket).await;
+    assert_completion(call.await.unwrap().unwrap(), "a-chat", "local reply").await;
+    fixture.no_more().await;
+}
+
+#[tokio::test]
+async fn m2_saturated_target_is_skipped_while_stream_retains_it() {
+    let fixture = Routed::start(RoutedOptions {
+        open_concurrency: 1,
+        ..Default::default()
+    })
+    .await;
+    let first = fixture.call(routed_input("a-chat", true));
+    let (mut primary, _) = fixture.gateway.upstream().await;
+    sse_start(&mut primary).await;
+    wire_chunk(&mut primary, TEXT).await.unwrap();
+    let mut response = first.await.unwrap().unwrap();
+    assert!(response.chunk().await.unwrap().is_some());
+
+    let next = fixture.call(routed_input("a-chat", false));
+    let (mut secondary, _) = fixture.anth().await;
+    send_anth(&mut secondary).await;
+    assert_completion(next.await.unwrap().unwrap(), "a-chat", "anthropic reply").await;
+    fixture.no_more().await;
+    wire_chunk(&mut primary, FINISH).await.unwrap();
+    wire_chunk(&mut primary, DONE).await.unwrap();
+    assert!(response.text().await.unwrap().ends_with("data: [DONE]\n\n"));
+}
+
+#[tokio::test]
+async fn m2_request_deadline_applies_across_retry_and_prevents_further_dispatch() {
+    let fixture=Routed::start(RoutedOptions{
+        retry_ms:125,max_delay_ms:200,
+        extra:"[gateway.timeouts]\nconnect_ms=40\nupstream_header_ms=240\nfirst_event_ms=240\nidle_ms=240\nattempt_ms=250\nrequest_ms=330",
+        ..Default::default()
+    }).await;
+    let call = fixture.call(routed_input("a-chat", false));
+    let (mut first, _) = fixture.gateway.upstream().await;
+    http_reply(
+        &mut first,
+        "503 Service Unavailable",
+        "application/json",
+        b"",
+    )
+    .await;
+    let (mut retry, _) = fixture.gateway.upstream().await;
+    assert_socket_closed(&mut retry).await;
+    match call.await.unwrap() {
+        Ok(response) => {
+            assert_error(response, StatusCode::GATEWAY_TIMEOUT, "upstream_timeout").await
+        }
+        Err(error) => assert!(
+            error.is_request(),
+            "request watchdog closes the socket at the same deadline"
+        ),
+    }
+    fixture.no_more().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn m2_shutdown_interrupts_retry_delay_without_further_dispatch() {
+    let mut fixture = Routed::start(RoutedOptions {
+        extra: "[gateway.timeouts]\nshutdown_ms=400",
+        ..Default::default()
+    })
+    .await;
+    let call = fixture.call(routed_input("a-chat", false));
+    let (mut socket, _) = fixture.gateway.upstream().await;
+    throttle(&mut socket).await;
+    assert_socket_closed(&mut socket).await;
+    let started = Instant::now();
+    fixture.gateway.terminate().await;
+    let exit = timeout(Duration::from_millis(800), fixture.gateway.child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(exit.success() && started.elapsed() < Duration::from_millis(800));
+    if let Ok(response) = call.await.unwrap() {
+        assert_error(
+            response,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "upstream_unavailable",
+        )
+        .await;
+    }
+    fixture.no_more().await;
+}
+
+#[tokio::test]
+async fn m2_anthropic_error_event_falls_back_to_ollama_without_exposing_error_text() {
+    let fixture = Routed::start(RoutedOptions {
+        open_attempts: 1,
+        ..Default::default()
+    })
+    .await;
+    let call = fixture.call(routed_input("a-chat", true));
+    let (mut primary, _) = fixture.gateway.upstream().await;
+    http_reply(
+        &mut primary,
+        "401 Unauthorized",
+        "application/json",
+        PROVIDER_DIAGNOSTIC.as_bytes(),
+    )
+    .await;
+    let (mut secondary, _) = fixture.anth().await;
+    sse_start(&mut secondary).await;
+    anth_event(
+        &mut secondary,
+        json!({"type":"error","error":{"type":"overloaded_error","message":PROVIDER_DIAGNOSTIC}}),
+    )
+    .await;
+    let (mut socket, _) = fixture.ollama().await;
+    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await.unwrap();
+    wire_chunk(&mut socket,br#"{"message":{"role":"assistant","content":"ollama final"},"done":true,"done_reason":"stop"}"#).await.unwrap();
+    wire_chunk(&mut socket, b"\n").await.unwrap();
+    let chunks = stream_body(call.await.unwrap().unwrap(), "a-chat").await;
+    assert_eq!(chunks[0]["choices"][0]["delta"]["content"], "ollama final");
+    assert!(
+        chunks
+            .iter()
+            .all(|chunk| !chunk.to_string().contains(PROVIDER_DIAGNOSTIC))
+    );
+    fixture.no_more().await;
+}
+
+#[tokio::test]
+async fn m2_ollama_eof_without_done_fails_committed_stream() {
+    let fixture = Routed::start(Default::default()).await;
+    let call = fixture.call(routed_input("ollama-only", true));
+    let (mut socket, _) = fixture.ollama().await;
+    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await.unwrap();
+    wire_chunk(
+        &mut socket,
+        b"{\"message\":{\"role\":\"assistant\",\"content\":\"text\"},\"done\":false}\n",
+    )
+    .await
+    .unwrap();
+    let mut response = call.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(String::from_utf8_lossy(&response.chunk().await.unwrap().unwrap()).contains("text"));
+    sse_end(&mut socket).await;
+    assert!(response.chunk().await.is_err());
+    fixture.no_more().await;
 }

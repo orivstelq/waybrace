@@ -1,25 +1,17 @@
 use axum::body::Bytes;
 
-use crate::api_error::ApiError;
+use crate::failure::{Failure, FailureKind as F};
 
 pub(crate) enum Event {
-    Data(Vec<u8>),
+    Data(Vec<u8>, String),
     Heartbeat,
-}
-
-#[derive(Default)]
-enum EventType {
-    #[default]
-    Message,
-    Heartbeat,
-    Unsupported,
 }
 
 pub(crate) struct Framer {
     line: Vec<u8>,
     data: Vec<u8>,
     has_data: bool,
-    kind: EventType,
+    name: String,
     size: usize,
     limit: usize,
 }
@@ -30,13 +22,13 @@ impl Framer {
             line: Vec::new(),
             data: Vec::new(),
             has_data: false,
-            kind: EventType::Message,
+            name: String::new(),
             size: 0,
             limit,
         }
     }
 
-    pub(crate) fn next(&mut self, input: &mut Bytes) -> Result<Option<Event>, ApiError> {
+    pub(crate) fn next(&mut self, input: &mut Bytes) -> Result<Option<Event>, Failure> {
         while !input.is_empty() {
             let newline = input.iter().position(|&byte| byte == b'\n');
             let len = newline.map_or(input.len(), |index| index + 1);
@@ -44,7 +36,7 @@ impl Framer {
                 .size
                 .checked_add(len)
                 .filter(|&size| size <= self.limit)
-                .ok_or(ApiError::UpstreamResponse)?;
+                .ok_or(F::Malformed)?;
             let part = input.split_to(len);
             let Some(index) = newline else {
                 self.line.extend_from_slice(&part);
@@ -54,17 +46,17 @@ impl Framer {
             if self.line.last() == Some(&b'\r') {
                 self.line.pop();
             }
-            let line = std::str::from_utf8(&self.line).map_err(|_| ApiError::UpstreamResponse)?;
+            let line = std::str::from_utf8(&self.line).map_err(|_| F::Malformed)?;
             if line.is_empty() {
                 self.size = 0;
                 let has_data = std::mem::take(&mut self.has_data);
-                let kind = std::mem::take(&mut self.kind);
+                let name = std::mem::take(&mut self.name);
                 if has_data {
                     let data = std::mem::take(&mut self.data);
-                    return match kind {
-                        EventType::Message => Ok(Some(Event::Data(data))),
-                        EventType::Heartbeat => Ok(Some(Event::Heartbeat)),
-                        EventType::Unsupported => Err(ApiError::UpstreamResponse),
+                    return if matches!(name.as_str(), "heartbeat" | "keepalive" | "keep-alive") {
+                        Ok(Some(Event::Heartbeat))
+                    } else {
+                        Ok(Some(Event::Data(data, name)))
                     };
                 }
                 continue;
@@ -80,11 +72,8 @@ impl Framer {
                     self.data.extend_from_slice(value.as_bytes());
                 }
                 "event" => {
-                    self.kind = match value {
-                        "" | "message" => EventType::Message,
-                        "ping" | "heartbeat" | "keepalive" | "keep-alive" => EventType::Heartbeat,
-                        _ => EventType::Unsupported,
-                    };
+                    self.name.clear();
+                    self.name.push_str(value);
                 }
                 _ => {}
             }
@@ -104,11 +93,11 @@ mod tests {
         let mut chunk = Bytes::from_static(b": comment\r\n\r\ndata: caf\xc3");
         assert!(parser.next(&mut chunk).unwrap().is_none());
         let mut chunk = Bytes::from_static(b"\xa9\r\ndata: line\r\n\r\ndata: next\n\n");
-        let Some(Event::Data(event)) = parser.next(&mut chunk).unwrap() else {
+        let Some(Event::Data(event, _)) = parser.next(&mut chunk).unwrap() else {
             panic!("expected data")
         };
         assert_eq!(event, "café\nline".as_bytes());
-        let Some(Event::Data(event)) = parser.next(&mut chunk).unwrap() else {
+        let Some(Event::Data(event, _)) = parser.next(&mut chunk).unwrap() else {
             panic!("expected data")
         };
         assert_eq!(event, b"next");
@@ -134,7 +123,7 @@ mod tests {
             parser
                 .next(&mut Bytes::from_static(b"event: ping\ndata: ping\n\n"))
                 .unwrap(),
-            Some(Event::Heartbeat)
+            Some(Event::Data(_, name)) if name == "ping"
         ));
         assert!(
             parser

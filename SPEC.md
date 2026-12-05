@@ -43,20 +43,21 @@ restrict access to configuration, environment secrets, database, and backups.
 ### M1 and M2 development egress gate
 
 Until M3 implements durable admission, the executable may dispatch only to
-explicitly configured local mocks. M1 accepts a fixed HTTP path on a literal
-loopback IP and explicit port. It rejects DNS names, non-loopback addresses,
-HTTPS, userinfo, URL suffixes, and the gateway's own listener. An upstream
-credential must be a mock-format token resolved at startup. Use freshly
-generated local values. Gateway keys use a separate format and are never
-forwarded to the mock. The local host and the service bound to the configured
-mock address remain within the operator's trust boundary.
+explicitly configured local mocks. OpenAI uses `/v1/chat/completions`,
+Anthropic uses `/v1/messages`, and Ollama uses `/api/chat`. Each endpoint uses
+a literal loopback IP and an explicit HTTP port. Reject DNS names,
+non-loopback addresses, HTTPS, userinfo, URL suffixes, and the gateway's own
+listener. Resolve protocol-specific synthetic credentials before binding for
+OpenAI and Anthropic. Ollama uses no credential. Never forward gateway
+credentials. The configured loopback service remains within the operator's
+trust boundary.
 
 Public HTTPS will require an approved origin, validation of every candidate
 address, and a connector that dials only an approved address selected from the
 validated resolution. Preserve the configured host in the HTTP authority and
 TLS SNI and keep normal certificate validation. Repeat validation on new
 resolution and prevent reuse across incompatible destination policies. Keep
-redirects disabled and bypass ambient proxies. M1 exercises the literal-IP
+redirects disabled and bypass ambient proxies. M2 exercises the literal-IP
 path. Public HTTPS connector enforcement remains pending.
 
 ## Client API
@@ -67,7 +68,8 @@ path. Public HTTPS connector enforcement remains pending.
   optional positive integer `max_tokens`. System messages form an initial
   prefix. Apply the alias limits to message count, input size, and output
   tokens. Require a user message and reject assistant messages before the
-  first user message. Use the configured output cap when the client omits
+  first user message. Require a final user message for aliases with an
+  Anthropic route. Use the configured output cap when the client omits
   `max_tokens`. Validate role and ordering constraints before dispatch.
 - Reject unsupported fields and features, including tools, multimodal content,
   extra choices, and unimplemented tuning and streaming options. Reject
@@ -101,7 +103,11 @@ executor applies decisions and records outcomes.
 An adapter maps validated internal chat types to a configured provider API,
 normalizes complete replies or incremental text events, and classifies
 failures and usage evidence. Use OpenAI Chat Completions, Anthropic Messages,
-and Ollama Chat. Centralize HTTP client construction, credential lookup,
+and Ollama Chat. The local adapters implement OpenAI SSE, Anthropic named
+text-block SSE, and Ollama NDJSON with explicit terminal markers. Retain
+typed usage evidence. Treat Anthropic delta usage as cumulative, keeping
+cache categories distinct and deriving the client prompt total with checked
+arithmetic. Use only terminal counts from Ollama. Centralize HTTP client construction, credential lookup,
 destination enforcement, deadlines, and stream bounds. Adapters do not make
 routing, admission, settlement, or downstream commitment decisions. Introduce
 provider interfaces when the adapters justify a common boundary.
@@ -137,18 +143,24 @@ prevent delivery of any final diagnostic.
 Each alias defines ordered provider/model targets and finite per-target and
 total attempt caps. Traverse the order in configuration, skipping unavailable
 targets. Retry a target only while the configured count and deadline permit
-it. Delays honor a valid bounded upstream retry hint and otherwise use
-bounded policy backoff. If jitter is enabled, the decision function takes
-explicit random inputs. Never hedge or overlap provider attempts.
+it. M2 uses doubling backoff with configured initial and maximum delays and
+no jitter. A single valid `Retry-After` value in unsigned decimal seconds may
+raise the delay within the configured cap and original request deadline.
+Unsafe or unsupported hints are ignored. Never hedge or overlap provider
+attempts. Retain target identity, attempt ordinal, completion time, and typed
+outcome in a bounded request-local history. This history feeds the pure policy
+function. Durable accounting and recorded replay remain later milestones.
 
-Transport failures, upstream deadlines, upstream 429 and 5xx responses, and
-malformed upstream protocol permit another eligible attempt before commitment.
-Retry a target only for transient transport failures, 429, or 5xx when policy
-permits it. Skip to the next eligible target after a protocol error or a
-provider authentication or capability failure. Client errors, cancellation,
-and internal accounting failures stop routing. A full target or open breaker
-skips dispatch. Exhaustion returns a sanitized error and preserves all
-already incurred or uncertain attempt liabilities.
+Retry a target only for transient transport failures and 429 and 5xx failure
+classes, including equivalent Anthropic error events. Timeouts, unusable or
+unsupported responses, provider authentication and capability errors, and
+unclassified native errors can advance to another target before commitment.
+Client cancellation and internal failures stop routing. A full target or
+open breaker skips dispatch and uses no attempt. Exhaustion uses the last
+dispatched failure or 503 if no target admitted an attempt. An expired
+request deadline takes precedence. When a connection watchdog must tear down
+a stalled transport, it may be unable to deliver the error response.
+
 
 ## Rate and concurrency limits
 
@@ -161,6 +173,14 @@ bounds. Bound concurrent SQLite work and reconciliation batches. Keep key
 limiter state bounded by the enabled key registry. Do not queue unbounded
 work or create a task per delayed attempt.
 
+M2 uses one token per valid authenticated request, including model discovery.
+Check global and key capacity before charging the key bucket. Refill by
+elapsed monotonic nanoseconds, using integer billionths of a token and
+saturating at burst capacity. A backward clock sample adds no credit.
+Invalid, forbidden, and capacity-rejected requests consume no quota.
+Return 429 with whole seconds rounded up to the next token on rate exhaustion.
+Return 429 for key concurrency and 503 for global concurrency.
+
 ## Circuit breaker
 
 Each configured provider target has a breaker with closed, open, and half-open
@@ -169,7 +189,9 @@ configured number of breaker-eligible outcomes, ordered by application of
 their results. Open at the configured failure count. Require a positive
 threshold no larger than the window. Include successful attempts and provider
 transport, timeout, protocol, 429, and 5xx failures. Exclude cancellation,
-local admission failures, and operator/configuration errors.
+local admission failures, and operator/configuration errors. A connection
+teardown with an unfinished provider response is inconclusive. A stream
+counts as successful only after a valid upstream terminal sequence.
 
 After the cooldown, admit one half-open probe per target generation using an
 atomic state transition under the breaker's synchronization boundary. Other
@@ -265,24 +287,24 @@ malformed TOML, invalid types, disallowed addresses, and oversized files.
 `check-config` performs static validation of the operator-supplied file.
 The M0 minimal document remains valid for this command.
 
-M1 serving requires the `gateway` table. It contains a local mock endpoint
-and credential environment reference, a bounded mapping of aliases to
-upstream identifiers, and a bounded registry of key IDs, SHA-256 digests,
-and allowed aliases. Runtime secret resolution happens separately before
-binding. Optional limits and timeouts have finite defaults. Validate their
-range and relationships before binding. See [README.md](README.md) for the
-schema, provisioning procedure, and defaults.
+M2 serving requires named provider targets with ordered per-alias routes and
+input and output limits. A bounded key registry holds SHA-256 digests,
+allowed aliases, and per-key rate and concurrency limits. The schema includes
+target capacity and breaker windows, finite backoff and attempt counts, and
+request and attempt deadlines. Resolve runtime credentials before binding.
+Version 1 M1 configurations using `gateway.mock` and string model mappings
+still normalize to a single OpenAI target with one dispatch per request.
+Reject configurations that mix the two formats. See [README.md](README.md)
+for bounds, defaults, and a reproducible local fixture.
 
-Later milestones extend the versioned schema with named provider endpoints,
-ordered target lists, rate limits, breaker thresholds, integer price and budget policy,
-SQLite path, retention policy, and telemetry settings. Validate references,
-require explicit bounds and intentional exposure choices, and reject
-contradictory policies before binding. Startup validates the effective
-configuration. A restart applies configuration changes in V1.
+Later milestones extend the schema with validated public HTTPS origins,
+pricing, budget policy, SQLite path, retention, and telemetry settings.
+Validate references, limits, and exposure choices before binding. A restart
+applies configuration changes in V1.
 
 ## CLI and TUI
 
-M1 implements `--help`, `--version`,
+M2 implements `--help`, `--version`,
 `check-config --config <path> [--output text|json]`, and
 `serve --config <path>` for foreground operation with bounded shutdown.
 Exit 0 means success,
@@ -315,18 +337,18 @@ environment proxy settings or accept client-supplied outbound headers.
 
 | ID | Required invariant | Implementation | Test coverage and milestone |
 | --- | --- | --- | --- |
-| WB-INV-001 | No transparent fallback after committing downstream HTTP headers, including before the first token. | M1 commitment implemented | Local socket tests cover pre-commit errors, post-header failures, and disconnect after reading headers only. Routed fallback coverage is pending M2. |
-| WB-INV-002 | Attribute every potentially billable attempt to its request and provider. | Pending | Pending. M3 tests per-attempt identity across retry and fallback. |
+| WB-INV-001 | No transparent fallback after committing downstream HTTP headers, including before the first token. | M2 implemented | Socket tests count routed pre-commit fallback and zero dispatches after committed failure, including disconnect after headers only. |
+| WB-INV-002 | Attribute every potentially billable attempt to its request and provider. | Partial | M2 tests request-local attempt ordinals and target identity across retries and fallback. Durable attribution is pending M3. |
 | WB-INV-003 | Concurrent admission never reserves beyond the available configured budget. | Pending | Pending. M3 races independent connections against a shared budget. |
 | WB-INV-004 | Ledger settlement is idempotent. | Pending | Pending. M3 repeats settlement with identical and conflicting evidence. |
 | WB-INV-005 | Uncertain provider liabilities survive restart. | Pending | Pending. M3 reopens a ledger after simulated crashes around dispatch and settlement. |
-| WB-INV-006 | Operational logs, metrics, and persisted routing traces omit credentials and prompt content. | Partial | M1 tests CLI, captured process output, API errors, and credential isolation. Metrics and routing traces are pending M4. |
-| WB-INV-007 | Circuit breaker recovery probes remain bounded under concurrency. | Pending | Pending. M2 races callers at cooldown expiry and tests stale probe outcomes. |
-| WB-INV-008 | Cancellation has a defined upstream cancellation, cleanup, and usage reconciliation path. | Partial | M1 tests socket teardown and permit recovery on pre- and post-commit disconnect, timeout, and bounded shutdown. Durable reconciliation is pending M3. |
-| WB-INV-009 | Identical recorded decision inputs, policy, logical clock inputs, and seed yield identical replay decisions. | Pending | Pending. M4 replays fixed and seeded traces and rejects incompatible schemas. |
-| WB-INV-010 | A client cannot choose arbitrary upstream URLs. | M1 loopback policy implemented | M1 tests endpoint overrides, rejected external destinations, redirects, and proxy bypass. Public HTTPS enforcement and the full adapter matrix are pending. |
+| WB-INV-006 | Operational logs, metrics, and persisted routing traces omit credentials and prompt content. | Partial | M2 tests sanitized API errors and separate credentials across local adapters. Metrics and persisted traces are pending M4. |
+| WB-INV-007 | Circuit breaker recovery probes remain bounded under concurrency. | M2 implemented | Threaded and socket tests admit exactly one probe and show that stale outcomes cannot overwrite recovered state. |
+| WB-INV-008 | Cancellation has a defined upstream cancellation, cleanup, and usage reconciliation path. | Partial | M2 tests disconnect during backoff and streaming, request and target permit recovery, and shutdown. Durable reconciliation is pending M3. |
+| WB-INV-009 | Identical recorded decision inputs, policy, logical clock inputs, and seed yield identical replay decisions. | Partial | Paused-clock tests verify pure deterministic routing decisions and deadlines. Recorded replay is pending M4. |
+| WB-INV-010 | A client cannot choose arbitrary upstream URLs. | M2 loopback policy implemented | Tests cover native paths, rejected external destinations and overrides, redirects, proxy bypass, and protocol-specific credentials. Public HTTPS enforcement is pending. |
 | WB-INV-011 | Operational monitoring cannot mutate gateway state. | Pending | Pending. M4 verifies read-only monitor operations and database access. |
-| WB-INV-012 | Queues, buffers, retries, request bodies, and relevant concurrency have explicit bounds. | Partial | M1 tests ingress capacity, request and response bounds, SSE frame caps, deadlines, backpressure, and single attempts. Later subsystem bounds and full-system stress tests are pending. |
+| WB-INV-012 | Queues, buffers, retries, request bodies, and relevant concurrency have explicit bounds. | Partial | M2 tests retry and deadline bounds, bucket and concurrency admission, breaker probes, and SSE and NDJSON framing. Later subsystem bounds and stress tests are pending. |
 
 ## Milestone acceptance
 
