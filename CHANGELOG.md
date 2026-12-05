@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Added structured diagnostics, bounded Prometheus metrics, and optional
+  loopback OTLP HTTP trace export.
+- Added an authenticated read-only operational listener, retained routing
+  records, and the `inspect`, `replay`, and `top` commands.
+- Added seeded local provider faults and verification for replay, operational
+  isolation, and terminal navigation.
+
 - Added SQLite-backed per-instance and per-key budget admission, per-attempt
   reservations, durable dispatch markers, settlement, and restart recovery.
 - Added persistent gateway key issuance, digest import, listing and revocation,

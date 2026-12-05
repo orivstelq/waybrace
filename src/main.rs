@@ -11,6 +11,7 @@ mod failure;
 mod ledger;
 mod ollama;
 mod openai;
+mod operations;
 mod pricing;
 mod provider;
 mod routing;

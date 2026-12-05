@@ -5,7 +5,11 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum, error::ErrorKind};
 use serde_json::json;
 
-use crate::{config, ledger, server};
+use crate::{
+    config, ledger,
+    operations::{api, replay, top},
+    server,
+};
 use clap::Args;
 use tokio::time::Instant;
 
@@ -47,6 +51,29 @@ enum Command {
         config: PathBuf,
         #[command(subcommand)]
         operation: LedgerCommand,
+    },
+    /// Read a sanitized request record from the live operational interface
+    Inspect {
+        request_id: String,
+        #[arg(long, value_name = "PATH")]
+        config: PathBuf,
+        #[arg(long, value_enum, default_value = "text")]
+        output: Output,
+        /// Write a standalone complete replay record to stdout
+        #[arg(long)]
+        trace: bool,
+    },
+    /// Verify recorded routing decisions offline
+    Replay {
+        #[arg(value_name = "TRACE_FILE")]
+        file: PathBuf,
+        #[arg(long, value_enum, default_value = "text")]
+        output: Output,
+    },
+    /// Attach a read-only terminal monitor to the running gateway
+    Top {
+        #[arg(long, value_name = "PATH")]
+        config: PathBuf,
     },
 }
 
@@ -123,7 +150,100 @@ pub(crate) fn run() -> ExitCode {
         Command::Serve { config } => serve(&config),
         Command::Keys { config, operation } => local(&config, LocalCommand::Keys(operation)),
         Command::Ledger { config, operation } => local(&config, LocalCommand::Ledger(operation)),
+        Command::Inspect {
+            request_id,
+            config,
+            output,
+            trace,
+        } => operational(&config, |runtime, client| {
+            let data = runtime.block_on(async {
+                if trace {
+                    serde_json::to_string(&client.export(&request_id).await?)
+                        .map_err(|_| api::Error::Unavailable)
+                } else {
+                    let inspection = client.inspect(&request_id).await?;
+                    render_local(&inspection, output).map_err(|_| api::Error::Unavailable)
+                }
+            });
+            match data {
+                Ok(data) => print_output(&data),
+                Err(error) => local_error(&error),
+            }
+        }),
+        Command::Replay { file, output } => {
+            let result = replay::file(&file);
+            let (status, code) = match &result {
+                Ok(_) => ("ok", ExitCode::SUCCESS),
+                Err(replay::VerifyError::Diverged(_)) => ("divergence", ExitCode::from(3)),
+                Err(replay::VerifyError::Invalid) => ("invalid", ExitCode::FAILURE),
+            };
+            if matches!(output, Output::Json) {
+                let value = match &result {
+                    Ok(count) => json!({"status": status, "decisions": count}),
+                    Err(replay::VerifyError::Diverged(index)) => {
+                        json!({"status": status, "event": index})
+                    }
+                    Err(replay::VerifyError::Invalid) => json!({"status": status}),
+                };
+                if print_output(&value.to_string()) != ExitCode::SUCCESS {
+                    return ExitCode::FAILURE;
+                }
+            } else {
+                match result {
+                    Ok(count) => {
+                        return print_output(&format!("Verified {count} routing decisions."));
+                    }
+                    Err(error) => {
+                        let _ = local_error(&error);
+                    }
+                }
+            }
+            code
+        }
+        Command::Top { config } => operational(&config, |runtime, client| {
+            match runtime.block_on(top::run(client)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => local_error(&error),
+            }
+        }),
     }
+}
+
+fn print_output(data: &str) -> ExitCode {
+    let mut stdout = io::stdout().lock();
+    if writeln!(stdout, "{data}")
+        .and_then(|()| stdout.flush())
+        .is_ok()
+    {
+        ExitCode::SUCCESS
+    } else {
+        local_error(&"Cannot write command output.")
+    }
+}
+
+fn operational(
+    path: &std::path::Path,
+    command: impl FnOnce(tokio::runtime::Runtime, api::Client) -> ExitCode,
+) -> ExitCode {
+    let config = match config::read(path) {
+        Ok(config) => config,
+        Err(error) => return local_error(&error),
+    };
+    let Some(settings) = config.telemetry.operations else {
+        return local_error(&api::Error::Credential);
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => return local_error(&api::Error::Unavailable),
+    };
+    let client = match api::Client::new(settings) {
+        Ok(client) => client,
+        Err(error) => return local_error(&error),
+    };
+    command(runtime, client)
 }
 
 fn check_config(path: &std::path::Path, output: Output) -> ExitCode {

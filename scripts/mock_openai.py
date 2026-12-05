@@ -3,15 +3,50 @@
 
 import argparse
 import hmac
+import hashlib
 import json
 import os
 import re
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import socket
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 OPENAI_PATH = "/v1/chat/completions"
 ANTHROPIC_PATH = "/v1/messages"
 OLLAMA_PATH = "/api/chat"
+
+
+SCENARIOS = {
+    "success": ["success"],
+    "retry": ["429", "success"],
+    "fallback": ["5xx", "5xx"],
+    "auth": ["auth"],
+    "capability": ["capability"],
+    "precommit": ["malformed-sse"],
+    "ndjson": ["malformed-ndjson"],
+    "fragmented": ["fragmented"],
+    "disconnect": ["interrupt"],
+    "first-event": ["delay-first"],
+    "idle": ["idle"],
+    "missing-terminal": ["missing-terminal"],
+    "postcommit": ["post-failure"],
+    "recovery": ["5xx", "success"],
+    "saturation": ["idle", "success"],
+    "cancellation": ["idle"],
+    "unknown-usage": ["unknown-usage"],
+}
+
+
+def plan(seed, scenario):
+    # The plan records one SHA-256-derived 32-bit word per configured step.
+    # Fragmentation uses it to choose a stable write width in [1, 11].
+    return [
+        {"fault": fault, "word": int.from_bytes(hashlib.sha256(
+            f"waybrace-fault-v1:{seed}:{scenario}:{index}".encode()
+        ).digest()[:4], "big")}
+        for index, fault in enumerate(SCENARIOS[scenario])
+    ]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -29,14 +64,17 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def frames(self, content_type, records):
+    def frames(self, content_type, records, width=None):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Connection", "close")
         self.end_headers()
         for record in records:
-            self.wfile.write(record.encode())
-            self.wfile.flush()
+            encoded = record.encode()
+            chunk = width or len(encoded)
+            for offset in range(0, len(encoded), chunk):
+                self.wfile.write(encoded[offset:offset + chunk])
+                self.wfile.flush()
 
     def authorized(self):
         if self.path == OPENAI_PATH:
@@ -72,6 +110,13 @@ class Handler(BaseHTTPRequestHandler):
 
         streaming = request.get("stream") is True
         model = request.get("model")
+        if self.path == self.server.fault_path:
+            with self.server.plan_lock:
+                step = next(self.server.plan, None)
+            if step is not None:
+                print(f"Mock step {step['fault']} {self.path}", flush=True)
+                if self.fault(step, streaming):
+                    return
         if self.path == OPENAI_PATH and model in {"mock-text", "mock-unavailable"}:
             if model == "mock-unavailable":
                 self.reply(503, {"error": "configured mock failure"})
@@ -83,6 +128,50 @@ class Handler(BaseHTTPRequestHandler):
             self.ollama(streaming)
         else:
             self.reply(400, {"error": "invalid mock model"})
+
+    def fault(self, step, streaming):
+        fault = step["fault"]
+        statuses = {"429": 429, "5xx": 503, "auth": 401, "capability": 400}
+        if fault in statuses:
+            self.reply(statuses[fault], {"error": "scripted mock failure"})
+            return True
+        if fault == "interrupt":
+            self.close_connection = True
+            self.connection.shutdown(socket.SHUT_RDWR)
+            return True
+        if fault == "unknown-usage" and self.path == OPENAI_PATH and not streaming:
+            self.reply(200, {"choices": [{"index": 0, "message": {
+                "role": "assistant", "content": "mock usage unavailable",
+            }, "finish_reason": "stop"}]})
+            return True
+        if fault in {"malformed-sse", "malformed-ndjson"}:
+            ollama = self.path == OLLAMA_PATH
+            self.frames("application/x-ndjson" if ollama else "text/event-stream",
+                        ["{broken}\n" if ollama else "data: {broken}\n\n"])
+            return True
+        if fault in {"delay-first", "idle", "missing-terminal", "post-failure", "fragmented"} and self.path == OPENAI_PATH:
+            text = 'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"mock réplica"},"finish_reason":null}]}\n\n'
+            finish = 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+            counts = 'data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":2}}}\n\n'
+            terminal = "data: [DONE]\n\n"
+            def records():
+                if fault == "delay-first":
+                    yield ": ready\n\n"
+                    self.server.stop.wait(self.server.delay)
+                yield text
+                if fault in {"idle", "post-failure"}:
+                    self.server.stop.wait(self.server.delay)
+                if fault == "post-failure":
+                    yield "data: {broken}\n\n"
+                    return
+                if fault != "missing-terminal":
+                    yield finish
+                    yield counts
+                    yield terminal
+            width = 1 + step["word"] % 11 if fault == "fragmented" else None
+            self.frames("text/event-stream", records(), width)
+            return True
+        return False
 
     def openai(self, streaming):
         usage = {
@@ -138,7 +227,14 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, terminal | {"message": message})
 
 
-class MockServer(HTTPServer):
+class MockServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(35)
+        return connection, address
+
     def handle_error(self, _request, _client_address):
         # A fixture peer may close early on purpose. Never print its inputs.
         pass
@@ -147,7 +243,18 @@ class MockServer(HTTPServer):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=18081)
+    parser.add_argument("--scenario", choices=tuple(SCENARIOS))
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--fault-path", choices=(OPENAI_PATH, ANTHROPIC_PATH, OLLAMA_PATH), default=OPENAI_PATH)
+    parser.add_argument("--delay-ms", type=int, default=5500)
+    parser.add_argument("--plan", action="store_true", help="Print the planned steps without binding")
     args = parser.parse_args()
+    if not (0 <= args.seed <= 2**64 - 1 and 1 <= args.delay_ms <= 30_000):
+        parser.error("Seed or delay is out of range")
+    steps = plan(args.seed, args.scenario) if args.scenario else []
+    if args.plan:
+        print(json.dumps({"algorithm": "waybrace-fault-v1", "seed": args.seed, "steps": steps}, sort_keys=True))
+        return
     token = os.environ.get("WAYBRACE_MOCK_TOKEN", "")
     anthropic = os.environ.get("WAYBRACE_ANTHROPIC_MOCK_TOKEN")
     if not re.fullmatch(r"wb_mock_[0-9a-fA-F]{64}", token):
@@ -155,6 +262,11 @@ def main():
     if anthropic is not None and not re.fullmatch(r"wb_anthropic_[0-9a-fA-F]{64}", anthropic):
         parser.exit(1, "Set WAYBRACE_ANTHROPIC_MOCK_TOKEN to a local Anthropic mock credential.\n")
     with MockServer(("127.0.0.1", args.port), Handler) as server:
+        server.plan = iter(steps)
+        server.plan_lock = threading.Lock()
+        server.stop = threading.Event()
+        server.delay = args.delay_ms / 1000
+        server.fault_path = OLLAMA_PATH if args.scenario == "ndjson" else args.fault_path
         server.authorization = f"Bearer {token}".encode()
         server.anthropic_token = anthropic.encode() if anthropic is not None else None
         print(f"Mock listening on 127.0.0.1:{server.server_port}.", flush=True)
@@ -162,6 +274,8 @@ def main():
             server.serve_forever()
         except KeyboardInterrupt:
             pass
+        finally:
+            server.stop.set()
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@ mod keys;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{
     ConnectOptions, Connection, Sqlite, SqliteConnection, SqlitePool, Transaction,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
@@ -22,6 +22,22 @@ use crate::{
 const DAY: i64 = 86_400;
 const RECOVERY_BATCH: i64 = 100;
 static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!();
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Evidence {
+    Unknown,
+    Partial,
+    Reported,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Financial {
+    Settled,
+    Uncertain,
+    Failed,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -71,11 +87,11 @@ pub(crate) struct Reservation<'a> {
     pub(crate) exposure: i64,
 }
 
-#[derive(Clone, Copy, Default, Serialize, sqlx::FromRow)]
-struct Exposure {
-    settled_micro: i64,
-    reserved_micro: i64,
-    unresolved_micro: i64,
+#[derive(Clone, Copy, Default, Serialize, Deserialize, sqlx::FromRow)]
+pub(crate) struct Exposure {
+    pub(crate) settled_micro: i64,
+    pub(crate) reserved_micro: i64,
+    pub(crate) unresolved_micro: i64,
 }
 
 impl Exposure {
@@ -87,15 +103,15 @@ impl Exposure {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub(crate) struct Summary {
-    day_utc: i64,
-    scope: String,
-    limit_micro: i64,
+    pub(crate) day_utc: i64,
+    pub(crate) scope: String,
+    pub(crate) limit_micro: i64,
     #[serde(flatten)]
-    exposure: Exposure,
-    remaining_micro: i64,
-    exhausted: bool,
+    pub(crate) exposure: Exposure,
+    pub(crate) remaining_micro: i64,
+    pub(crate) exhausted: bool,
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -339,7 +355,13 @@ impl Ledger {
         evidence: UsageEvidence,
         terminal: bool,
         now: i64,
-    ) -> Result<(), Error> {
+    ) -> Result<
+        (
+            crate::operations::replay::Financial,
+            crate::operations::replay::Evidence,
+        ),
+        Error,
+    > {
         let mut tx = self.writer().await?;
         let row = sqlx::query_as::<_, CurrentAttempt>(
             "SELECT state,rates,evidence,charge_micro FROM attempts WHERE id=?",
@@ -364,11 +386,23 @@ impl Ledger {
             (None, Some(_)) => ("uncertain", "partial", "uncertain"),
             (None, None) => ("uncertain", "unknown", "uncertain"),
         };
+        let result = (
+            if charge.is_some() {
+                Financial::Settled
+            } else {
+                Financial::Uncertain
+            },
+            match kind {
+                "reported" => Evidence::Reported,
+                "partial" => Evidence::Partial,
+                _ => Evidence::Unknown,
+            },
+        );
         let stored = supplied.or_else(|| row.evidence.clone());
         if row.state != "dispatched" {
             if row.state == state && row.evidence == stored && row.charge_micro == charge {
                 tx.rollback().await?;
-                return Ok(());
+                return Ok(result);
             }
             return Err(Error::Conflict);
         }
@@ -380,7 +414,7 @@ impl Ledger {
         }
         journal(&mut tx, id, event, now, charge, None).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(result)
     }
 
     #[cfg(test)]
@@ -423,7 +457,16 @@ impl Ledger {
     }
 
     pub(crate) async fn summary(&self, key: Option<&str>, now: i64) -> Result<Summary, Error> {
-        let mut tx = self.pool.begin().await?;
+        self.summary_from(&self.pool, key, now).await
+    }
+
+    pub(crate) async fn summary_from(
+        &self,
+        pool: &SqlitePool,
+        key: Option<&str>,
+        now: i64,
+    ) -> Result<Summary, Error> {
+        let mut tx = pool.begin().await?;
         if let Some(key) = key {
             let exists: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM gateway_keys WHERE id=?)")
@@ -647,6 +690,8 @@ fn open_storage(_: &Path, _: bool) -> Result<(std::path::PathBuf, File), Error> 
 pub(crate) struct Account {
     pub(crate) ledger: std::sync::Arc<Ledger>,
     pub(crate) id: String,
+    pub(crate) ordinal: usize,
+    pub(crate) observer: Option<std::sync::Arc<crate::operations::RequestObservation>>,
 }
 
 impl Account {
@@ -684,12 +729,38 @@ impl Account {
         terminal: bool,
         until: Instant,
     ) -> Result<(), crate::failure::Failure> {
-        self.ledger
+        let result = self
+            .ledger
             .bounded(
                 until,
                 self.ledger.finalize(&self.id, usage, terminal, unix_time()),
             )
-            .await
+            .await;
+        if let Some(observer) = &self.observer {
+            let (state, evidence) = result.as_ref().copied().unwrap_or((
+                Financial::Failed,
+                if usage == UsageEvidence::Unknown {
+                    Evidence::Unknown
+                } else {
+                    Evidence::Partial
+                },
+            ));
+            observer.accounting(self.ordinal, state, evidence);
+        }
+        result
+            .map(|_| ())
             .map_err(|_| crate::failure::FailureKind::Ledger.into())
+    }
+
+    pub(crate) fn stream_terminal(&self) {
+        if let Some(observer) = &self.observer {
+            observer.stream_terminal();
+        }
+    }
+
+    pub(crate) fn stream_error(&self) {
+        if let Some(observer) = &self.observer {
+            observer.stream_error();
+        }
     }
 }

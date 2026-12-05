@@ -154,6 +154,11 @@ impl Gateway {
             .arg("--config")
             .arg(path)
             .env("WB_TEST_MOCK_TOKEN", mock_token)
+            .env("WB_TEST_OPS_TOKEN", ops_token())
+            .env(
+                "OTEL_EXPORTER_OTLP_HEADERS",
+                "authorization=TEST_SENTINEL_AMBIENT_OTLP_61,x-test-inherited=yes",
+            )
             .env("TOKIO_WORKER_THREADS", "2");
         if let Some(token) = anthropic_token {
             command.env("WB_TEST_ANTHROPIC_TOKEN", token);
@@ -278,6 +283,11 @@ impl Gateway {
 }
 
 async fn read_mock(listener: &TcpListener) -> (TcpStream, String, Value) {
+    let (socket, headers, body) = read_http(listener).await;
+    (socket, headers, serde_json::from_slice(&body).unwrap())
+}
+
+async fn read_http(listener: &TcpListener) -> (TcpStream, String, Vec<u8>) {
     let (stream, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
     let mut stream = BufReader::new(stream);
     let (headers, body) = timeout(WAIT, async {
@@ -306,11 +316,7 @@ async fn read_mock(listener: &TcpListener) -> (TcpStream, String, Value) {
     })
     .await
     .unwrap();
-    (
-        stream.into_inner(),
-        headers,
-        serde_json::from_slice(&body).unwrap(),
-    )
+    (stream.into_inner(), headers, body)
 }
 
 fn chat_input(stream: bool) -> Value {
@@ -2331,4 +2337,639 @@ async fn m3_disconnect_while_waiting_for_sqlite_writer_starts_no_network_work() 
     server.no_upstream_request().await;
     let rows = server.attempts().await;
     assert!(rows.len() <= 1 && rows.iter().all(|row| row.state == "reserved"));
+}
+
+fn ops_token() -> String {
+    format!("wb_ops_{}", "ab7d".repeat(16))
+}
+
+async fn ops_config(format: &str, record_settings: &str) -> (SocketAddr, String) {
+    let port = listener().await.local_addr().unwrap();
+    (
+        port,
+        format!(
+            "\n[telemetry]\nlogs='{format}'\nverbosity='debug'\n[telemetry.operations]\nlistener='{port}'\ncredential_env='WB_TEST_OPS_TOKEN'\nquery_ms=1000\n[telemetry.operations.records]\n{record_settings}\n"
+        ),
+    )
+}
+
+fn ops_get(server: &Gateway, address: SocketAddr, path: &str) -> reqwest::RequestBuilder {
+    server
+        .client
+        .get(format!("http://{address}{path}"))
+        .bearer_auth(ops_token())
+}
+
+async fn read_trace(server: &Gateway, ops: SocketAddr, id: &str) -> Value {
+    timeout(WAIT, async {
+        loop {
+            let reply = ops_get(server, ops, &format!("/v1/requests/{id}/trace"))
+                .send()
+                .await
+                .unwrap();
+            if reply.status() == StatusCode::OK {
+                break reply.json::<Value>().await.unwrap();
+            }
+            assert_eq!(reply.status(), StatusCode::NOT_FOUND);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("complete trace becomes available")
+}
+
+#[tokio::test]
+async fn m4_operational_access_metrics_and_replay_match_durable_fallback() {
+    let (ops, settings) = ops_config("json", "").await;
+    let mut fixture = Routed::start(RoutedOptions {
+        extra: &settings,
+        ..Default::default()
+    })
+    .await;
+    let gateway = &fixture.gateway;
+    let snapshot_path = format!("http://{ops}/v1/snapshot");
+    for header in [None, Some("wrong"), Some(&gateway.gateway_token)] {
+        let mut request = gateway.client.get(&snapshot_path);
+        if let Some(header) = header {
+            request = request.bearer_auth(header);
+        }
+        assert_eq!(request.send().await.unwrap().status(), 401);
+    }
+    for path in [
+        "/metrics",
+        "/v1/snapshot",
+        "/v1/requests/example",
+        "/v1/faults",
+    ] {
+        let denied = gateway
+            .client
+            .get(format!("http://{}{path}", gateway.address))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), 404);
+    }
+    for path in [
+        "/metrics",
+        "/v1/snapshot",
+        "/v1/requests/example",
+        "/v1/faults",
+    ] {
+        assert_eq!(
+            gateway
+                .client
+                .post(format!("http://{ops}{path}"))
+                .bearer_auth(ops_token())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            405
+        );
+    }
+    for path in [
+        "/v1/requests/SELECT%20secret",
+        "/v1/snapshot?limit=100000",
+        "/v1/requests/xyz/trace",
+    ] {
+        assert_eq!(
+            ops_get(gateway, ops, path).send().await.unwrap().status(),
+            400
+        );
+    }
+
+    let call = fixture.call(routed_input("a-chat", true));
+    for _ in 0..2 {
+        let (mut socket, _) = fixture.gateway.upstream().await;
+        http_reply(
+            &mut socket,
+            "503 Service Unavailable",
+            "application/json",
+            PROVIDER_DIAGNOSTIC.as_bytes(),
+        )
+        .await;
+    }
+    let (mut upstream, _) = fixture.anth().await;
+    sse_start(&mut upstream).await;
+    finish_anth(&mut upstream).await;
+    let response = call.await.unwrap().unwrap();
+    let id = request_id(&response);
+    assert!(!stream_body(response, "a-chat").await.is_empty());
+    fixture.no_more().await;
+    let trace = read_trace(gateway, ops, &id).await;
+    assert_eq!(trace["delivery"], "finished");
+    assert_eq!(trace["request_id"], id);
+    assert_eq!(trace["candidates"][0]["target"], "openai");
+    assert_eq!(trace["committed"], true);
+    assert_eq!(
+        trace["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["phase"] == "sending")
+            .count(),
+        3
+    );
+    let metrics = ops_get(gateway, ops, "/metrics")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for metric in [
+        "waybrace_authenticated_requests_total 1",
+        "waybrace_upstream_dispatches_total 3",
+        "waybrace_retries_total 1",
+        "waybrace_fallbacks_total 1",
+        "waybrace_upstream_failures_total{failure=\"server\"} 2",
+        "waybrace_active_requests 0",
+        "waybrace_active_streams 0",
+        "waybrace_active_upstream_attempts 0",
+        "waybrace_attempt_duration_seconds_count 3",
+        "waybrace_first_event_seconds_count 1",
+    ] {
+        assert!(
+            metrics.lines().any(|line| line == metric),
+            "missing metric {metric}"
+        );
+    }
+    let bound_before = metrics
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .count();
+    for alias in ["unknown-0", "unknown-1", TEST_PROMPT] {
+        let response = gateway
+            .chat(routed_input(alias, false))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404);
+    }
+    let after = ops_get(gateway, ops, "/metrics")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(
+        after.lines().filter(|line| !line.starts_with('#')).count(),
+        bound_before
+    );
+    assert!(after.contains("waybrace_rejected_requests_total{class=\"client\"} 7"));
+    let snapshot: Value = ops_get(gateway, ops, "/v1/snapshot")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snapshot["attempts"], 3);
+    assert_eq!(snapshot["targets"][0]["first_event"]["observations"], 1);
+    assert_eq!(snapshot["budget"]["settled_micro"], 0);
+    assert_eq!(snapshot["recent"][0]["request_id"], id);
+    let inspect = executable()
+        .arg("inspect")
+        .arg(&id)
+        .arg("--config")
+        .arg(gateway.config_path())
+        .args(["--output", "json"])
+        .env("WB_TEST_OPS_TOKEN", ops_token())
+        .output()
+        .await
+        .unwrap();
+    assert!(inspect.status.success());
+    assert!(inspect.stderr.is_empty());
+    let inspection: Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    assert_eq!(inspection["trace_status"], "complete");
+    assert_eq!(inspection["accounting"][0]["state"], "uncertain");
+    assert_eq!(inspection["accounting"][2]["state"], "settled");
+    assert_eq!(
+        inspection["accounting"][2]["pricing_revision"],
+        "local-zero-v1"
+    );
+    assert_eq!(gateway.attempts().await.len(), 3);
+    let trace_file = gateway.directory.path().join("routing.json");
+    let export = executable()
+        .arg("inspect")
+        .arg(&id)
+        .arg("--config")
+        .arg(gateway.config_path())
+        .arg("--trace")
+        .env("WB_TEST_OPS_TOKEN", ops_token())
+        .output()
+        .await
+        .unwrap();
+    assert!(export.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&export.stdout).unwrap(),
+        trace
+    );
+    std::fs::write(&trace_file, &export.stdout).unwrap();
+    let run = || async {
+        executable()
+            .arg("replay")
+            .arg(&trace_file)
+            .args(["--output", "json"])
+            .output()
+            .await
+            .unwrap()
+    };
+    let first = run().await;
+    let second = run().await;
+    assert!(first.status.success());
+    assert_eq!(first.stdout, second.stdout);
+    let mut diverged = trace.clone();
+    diverged["events"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|e| e["event"] == "decision")
+        .unwrap()["result"] = json!({"kind":"advance"});
+    std::fs::write(&trace_file, diverged.to_string()).unwrap();
+    let result = run().await;
+    assert_eq!(result.status.code(), Some(3));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()["event"],
+        1
+    );
+    fixture.gateway.terminate().await;
+    assert!(fixture.gateway.child.wait().await.unwrap().success());
+    let mut logs = String::new();
+    fixture
+        .gateway
+        .child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut logs)
+        .await
+        .unwrap();
+    let log_events: Vec<Value> = logs
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for event in [
+        "upstream_dispatch",
+        "provider_completed",
+        "attempt_accounting",
+        "downstream_delivery",
+    ] {
+        assert!(log_events.iter().any(|log| log["event"] == event));
+    }
+    let persistence =
+        std::fs::read(fixture.gateway.directory.path().join("ledger.sqlite3")).unwrap();
+    for sentinel in [
+        TEST_PROMPT,
+        PROVIDER_DIAGNOSTIC,
+        &fixture.gateway.gateway_token,
+        &fixture.gateway.mock_token,
+        &ops_token(),
+        "Bearer ",
+    ] {
+        for output in [
+            logs.as_bytes(),
+            metrics.as_bytes(),
+            after.as_bytes(),
+            &inspect.stdout,
+            &export.stdout,
+            &persistence,
+            &serde_json::to_vec(&snapshot).unwrap(),
+        ] {
+            assert!(
+                !output
+                    .windows(sentinel.len())
+                    .any(|window| window == sentinel.as_bytes())
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn m4_stream_disconnect_releases_gauges_and_retains_exposure() {
+    let (ops, settings) = ops_config("text", "").await;
+    let mut server = Gateway::start(&format!("{}{}", priced_legacy(10), settings)).await;
+    let mut client = raw_chat(&server, false).await;
+    let (mut upstream, _) = server.upstream().await;
+    sse_start(&mut upstream).await;
+    wire_chunk(&mut upstream, TEXT).await.unwrap();
+    let headers = raw_headers(&mut client).await;
+    assert!(headers.starts_with("HTTP/1.1 200"));
+    let id = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("x-request-id: "))
+        .unwrap();
+    let active: Value = ops_get(&server, ops, "/v1/snapshot")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(active["active_requests"], 1);
+    assert_eq!(active["active_streams"], 1);
+    assert_eq!(active["active_attempts"], 1);
+    drop(client);
+    assert_socket_closed(&mut upstream).await;
+    let trace = read_trace(&server, ops, id).await;
+    assert_eq!(trace["delivery"], "interrupted");
+    let end: Value = ops_get(&server, ops, "/v1/snapshot")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(end["active_requests"], 0);
+    assert_eq!(end["active_streams"], 0);
+    assert_eq!(end["active_attempts"], 0);
+    assert_eq!(end["budget"]["unresolved_micro"], 10);
+    assert_error(
+        server.chat(chat_input(false)).send().await.unwrap(),
+        StatusCode::FORBIDDEN,
+        "budget_exceeded",
+    )
+    .await;
+    server.no_upstream_request().await;
+    let metrics = ops_get(&server, ops, "/metrics")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics.contains("waybrace_budget_denials_total 1"));
+    assert!(metrics.contains("waybrace_cancellations_total 1"));
+    server.terminate().await;
+    assert!(server.child.wait().await.unwrap().success());
+    let mut logs = String::new();
+    server
+        .child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut logs)
+        .await
+        .unwrap();
+    assert!(logs.contains("event=\"downstream_delivery\""));
+    assert!(!logs.contains(TEST_PROMPT));
+    assert!(!logs.contains('\x1b'));
+}
+
+#[tokio::test]
+async fn m4_otlp_binary_payload_stays_local_and_collector_cannot_block_requests() {
+    let collector = listener().await;
+    let (ops, mut settings) = ops_config("off", "").await;
+    writeln!(
+        settings,
+        "[telemetry.otlp]\nendpoint='http://{}/v1/traces'\nqueue=2\nbatch=2\ntimeout_ms=200",
+        collector.local_addr().unwrap()
+    )
+    .unwrap();
+    let mut server = Gateway::start(&settings).await;
+    let first = tokio::spawn(server.chat(chat_input(false)).send());
+    let (mut upstream, _) = server.upstream().await;
+    send_open(&mut upstream).await;
+    let response = first.await.unwrap().unwrap();
+    let id = request_id(&response);
+    assert_completion(response, "a-chat", "local reply").await;
+    let (mut collector_socket, headers, bytes) = read_http(&collector).await;
+    assert!(headers.starts_with("POST /v1/traces HTTP/1.1"));
+    assert!(headers.contains("application/x-protobuf"));
+    for sentinel in [
+        "waybrace.request",
+        "service.name",
+        "request_id",
+        &id,
+        "delivery",
+        "finished",
+    ] {
+        assert!(
+            bytes
+                .windows(sentinel.len())
+                .any(|window| window == sentinel.as_bytes())
+        );
+    }
+    for sentinel in [
+        TEST_PROMPT,
+        &server.mock_token,
+        &server.gateway_token,
+        &ops_token(),
+        "TEST_SENTINEL_AMBIENT_OTLP_61",
+    ] {
+        assert!(!headers.contains(sentinel));
+        assert!(
+            !bytes
+                .windows(sentinel.len())
+                .any(|window| window == sentinel.as_bytes())
+        );
+    }
+    assert!(!headers.contains("authorization:"));
+    let second = tokio::spawn(server.chat(chat_input(false)).send());
+    let (mut upstream, _) = server.upstream().await;
+    send_open(&mut upstream).await;
+    assert_completion(second.await.unwrap().unwrap(), "a-chat", "local reply").await;
+    assert_socket_closed(&mut collector_socket).await;
+    drop(collector);
+    timeout(WAIT, async {
+        loop {
+            let metrics = ops_get(&server, ops, "/metrics")
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            if metrics.lines().any(|line| {
+                line.starts_with("waybrace_telemetry_dropped_total{reason=\"export_failed\"}")
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.attempts().await.len(), 2);
+    server.terminate().await;
+    assert!(
+        timeout(WAIT, server.child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+}
+
+#[tokio::test]
+async fn m4_retention_cannot_erase_attempts_and_has_a_hard_record_cap() {
+    let (ops, settings) =
+        ops_config("off", "max_records=1\nmax_age_seconds=1\ncleanup_batch=1").await;
+    let server = Gateway::start(&format!("{}{}", priced_legacy(30), settings)).await;
+    let mut ids = Vec::new();
+    let mut db = server.database().await;
+    for _ in 0..2 {
+        let call = tokio::spawn(server.chat(chat_input(false)).send());
+        let (mut upstream, _) = server.upstream().await;
+        send_open(&mut upstream).await;
+        let response = call.await.unwrap().unwrap();
+        ids.push(request_id(&response));
+        assert_completion(response, "a-chat", "local reply").await;
+        if ids.len() == 1 {
+            read_trace(&server, ops, &ids[0]).await;
+        }
+    }
+    timeout(WAIT, async {
+        loop {
+            let metrics = ops_get(&server, ops, "/metrics")
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            if metrics.contains("waybrace_telemetry_dropped_total{reason=\"record_capacity\"} 1") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM operational_records")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    let absent: Value = ops_get(&server, ops, &format!("/v1/requests/{}", ids[1]))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(absent["trace_status"], "accounting_only");
+    assert_eq!(absent["accounting"][0]["charge_micro"], 3);
+    // The recorder performs an age-bounded cleanup on process restart.
+    sqlx::query("UPDATE operational_records SET captured_at=0")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    drop(db);
+    let mut server = server;
+    server.terminate().await;
+    assert!(server.child.wait().await.unwrap().success());
+    server.restart().await;
+    timeout(WAIT, async {
+        loop {
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM operational_records")
+                .fetch_one(&mut server.database().await)
+                .await
+                .unwrap();
+            if count == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.attempts().await.len(), 2);
+    assert_eq!(
+        server
+            .attempts()
+            .await
+            .iter()
+            .map(|row| row.charge_micro.unwrap())
+            .sum::<i64>(),
+        6
+    );
+}
+
+#[tokio::test]
+async fn m4_scraping_an_open_breaker_preserves_generation_and_counts_recovery() {
+    let (ops, settings) = ops_config("off", "").await;
+    let fixture = Routed::start(RoutedOptions {
+        threshold: 1,
+        cooldown_ms: 400,
+        open_attempts: 1,
+        extra: &settings,
+        ..Default::default()
+    })
+    .await;
+    let gateway = &fixture.gateway;
+    let request = fixture.call(routed_input("open-only", false));
+    let (mut open, _) = gateway.upstream().await;
+    http_reply(
+        &mut open,
+        "503 Service Unavailable",
+        "application/json",
+        b"",
+    )
+    .await;
+    assert_eq!(request.await.unwrap().unwrap().status(), 503);
+    for _ in 0..2 {
+        let snapshot: Value = ops_get(gateway, ops, "/v1/snapshot")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let target = snapshot["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "openai")
+            .unwrap();
+        assert_eq!(target["breaker"]["stage"], "open");
+        assert_eq!(target["breaker"]["generation"], 1);
+    }
+    let skipped = fixture.call(routed_input("a-chat", false));
+    let (mut secondary, _) = fixture.anth().await;
+    send_anth(&mut secondary).await;
+    let skipped = skipped.await.unwrap().unwrap();
+    let id = request_id(&skipped);
+    assert_completion(skipped, "a-chat", "anthropic reply").await;
+    let trace = read_trace(gateway, ops, &id).await;
+    assert_eq!(
+        trace["events"][0]["result"],
+        json!({"kind":"skip","value":"open"})
+    );
+    fixture.no_more().await;
+    tokio::time::sleep_until(Instant::now() + Duration::from_millis(400)).await;
+    let probe = fixture.call(routed_input("open-only", false));
+    let (mut open, _) = gateway.upstream().await;
+    let during: Value = ops_get(gateway, ops, "/v1/snapshot")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let target = during["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "openai")
+        .unwrap();
+    assert_eq!(target["breaker"]["stage"], "half_open");
+    send_open(&mut open).await;
+    assert_completion(probe.await.unwrap().unwrap(), "open-only", "local reply").await;
+    fixture.no_more().await;
+    let metrics = ops_get(gateway, ops, "/metrics")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for stage in ["open", "half_open", "closed"] {
+        assert!(metrics.contains(&format!(
+            "waybrace_breaker_transitions_total{{to=\"{stage}\"}} 1"
+        )));
+    }
+    assert!(metrics.contains("waybrace_breaker_state{target=\"openai\"} 0"));
+    assert_eq!(gateway.attempts().await.len(), 3);
 }

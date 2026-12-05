@@ -80,3 +80,26 @@ input_overhead_tokens = 32
 
 
 # Existing M1/M2 installations may retain [gateway.keys.<id>] and run keys import once.
+
+[telemetry]
+logs = "text"
+verbosity = "info"
+
+[telemetry.operations]
+listener = "127.0.0.1:9098"
+credential_env = "WAYBRACE_OPERATIONS_TOKEN"
+metrics = true
+
+[telemetry.operations.records]
+queue = 64
+max_records = 2048
+max_age_seconds = 86400
+cleanup_batch = 32
+
+# Optional. Use an explicit loopback OTLP HTTP/protobuf collector.
+# [telemetry.otlp]
+# endpoint = "http://127.0.0.1:4318/v1/traces"
+# queue = 128
+# batch = 16
+# timeout_ms = 250
+# sample_every = 1

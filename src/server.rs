@@ -4,7 +4,7 @@ use std::{
     io::{self, Write},
     net::SocketAddr,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -38,6 +38,7 @@ use crate::{
     downstream::{RequestContext, StreamDeadline},
     failure::FailureKind,
     ledger::{self, Ledger},
+    operations::{self, ConnectionObservation, RequestObservation, Telemetry, replay::Delivery},
     routing::Routing,
     transport::{TransportError, has_media_type},
 };
@@ -48,6 +49,8 @@ pub(crate) enum ServeError {
     MissingGateway,
     #[error("{0}")]
     Transport(#[from] TransportError),
+    #[error("{0}")]
+    Operations(#[from] operations::api::Error),
     #[error("{0}")]
     Ledger(#[from] ledger::Error),
     #[error("Cannot initialize request identifiers.")]
@@ -63,7 +66,8 @@ pub(crate) enum ServeError {
 }
 
 struct Gateway {
-    routing: Routing,
+    routing: Arc<Routing>,
+    telemetry: Option<Arc<Telemetry>>,
     models: BTreeMap<String, AliasConfig>,
     keys: BTreeMap<String, Key>,
     capacity: Arc<Semaphore>,
@@ -80,7 +84,11 @@ struct RequestScope {
 }
 
 impl Gateway {
-    async fn new(config: GatewayConfig, ledger: Arc<Ledger>) -> Result<Self, ServeError> {
+    async fn new(
+        config: GatewayConfig,
+        ledger: Arc<Ledger>,
+        telemetry: Option<Arc<Telemetry>>,
+    ) -> Result<Self, ServeError> {
         let keys = ledger
             .bounded(
                 Instant::now() + ledger.config.operation_timeout(),
@@ -92,7 +100,8 @@ impl Gateway {
         let mut id_seed = [0; 16];
         getrandom::fill(&mut id_seed).map_err(|_| ServeError::Random)?;
         Ok(Self {
-            routing,
+            routing: Arc::new(routing),
+            telemetry,
             models: config.models,
             keys: keys
                 .into_iter()
@@ -106,19 +115,43 @@ impl Gateway {
     }
 
     fn authenticate<'a>(&'a self, request: &Request) -> Result<(&'a str, &'a Key), ApiError> {
-        authenticate(request.headers(), &self.keys).ok_or(ApiError::Unauthorized)
+        let authenticated =
+            authenticate(request.headers(), &self.keys).ok_or(ApiError::Unauthorized)?;
+        if let Some(observation) = request
+            .extensions()
+            .get::<RequestScope>()
+            .and_then(|scope| scope.context.observation.as_ref())
+        {
+            observation.authenticated();
+        }
+        Ok(authenticated)
     }
 
     fn admit(&self, key: &Key, scope: &RequestScope) -> Result<(), ApiError> {
         let permits = key.admit(&self.capacity, Instant::now())?;
-        scope.permit.set(permits).map_err(|_| ApiError::Internal)
+        scope.permit.set(permits).map_err(|_| ApiError::Internal)?;
+        if let Some(observation) = &scope.context.observation {
+            observation.admitted();
+        }
+        Ok(())
     }
 
     fn request_context(&self) -> RequestContext {
         let index = self.request_count.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
+        let request_id = format!("wb-{:032x}-{index:016x}", self.id_prefix);
+        let observation = self.telemetry.as_ref().map(|telemetry| {
+            Arc::new(RequestObservation::new(
+                telemetry.clone(),
+                request_id.clone(),
+                started,
+            ))
+        });
         RequestContext {
-            request_id: format!("wb-{:032x}-{index:016x}", self.id_prefix),
-            deadline: Instant::now() + self.routing.timeouts.request,
+            request_id,
+            started,
+            observation,
+            deadline: started + self.routing.timeouts.request,
             created: unix_seconds(),
         }
     }
@@ -215,12 +248,18 @@ async fn connection(
     let request_permit = permit.clone();
     let (expiry, expires) = watch::channel(None);
     let service_shutdown = shutdown.clone();
+    let slot = Arc::new(Mutex::new(None));
+    let mut report = ConnectionObservation::new(slot.clone());
     let service = service_fn(move |request| {
         let shutdown = service_shutdown.clone();
         let router = router.clone();
         let request_permit = request_permit.clone();
         let expiry = expiry.clone();
         let context = gateway.request_context();
+        let observation = context.observation.clone();
+        if let Ok(mut slot) = slot.lock() {
+            *slot = observation.clone();
+        }
         async move {
             let mut request = request.map(Body::new);
             let id = HeaderValue::from_str(&context.request_id);
@@ -231,11 +270,15 @@ async fn connection(
                 shutdown,
             });
             let mut response = router.oneshot(request).await?;
-            if let Some(deadline) = response.extensions_mut().remove::<StreamDeadline>() {
+            let streaming = response.extensions_mut().remove::<StreamDeadline>();
+            if let Some(deadline) = streaming {
                 expiry.send_replace(Some(deadline.0));
             }
             if let Ok(id) = id {
                 response.headers_mut().insert("x-request-id", id);
+            }
+            if let Some(observation) = observation {
+                observation.headers(response.status().as_u16(), streaming.is_some());
             }
             Ok::<_, std::convert::Infallible>(response)
         }
@@ -253,18 +296,19 @@ async fn connection(
     tokio::pin!(task);
     let deadline = connection_expiry(expires);
     tokio::pin!(deadline);
-    tokio::select! {
+    let outcome = tokio::select! {
         biased;
-        _ = &mut task => {}
-        _ = &mut deadline => {}
+        result = &mut task => if result.is_ok() { Delivery::Finished } else { Delivery::Interrupted },
+        _ = &mut deadline => Delivery::Deadline,
         _ = async { let _ = shutdown.wait_for(|value| *value).await; } => {
             task.as_mut().graceful_shutdown();
             tokio::select! {
-                _ = &mut task => {}
-                _ = &mut deadline => {}
+                result = &mut task => if result.is_ok() { Delivery::Finished } else { Delivery::Shutdown },
+                _ = &mut deadline => Delivery::Shutdown,
             }
         }
-    }
+    };
+    report.outcome(outcome);
     drop(permit);
 }
 
@@ -307,11 +351,41 @@ pub(crate) async fn serve(config: ValidatedConfig) -> Result<(), ServeError> {
     let ledger = Arc::new(Ledger::open(config.ledger.ok_or(ledger::Error::MissingConfig)?).await?);
     let mut close_deadline = None;
     let result = async {
-        let gateway = Arc::new(Gateway::new(config_gateway, ledger.clone()).await?);
+        let (telemetry, mut workers) = Telemetry::new(&config.telemetry, &ledger)
+            .map_err(|_| operations::api::Error::Metrics)?;
+        let logs = operations::logs::Logs::start(&config.telemetry, &telemetry.metrics);
+        let operational = match config.telemetry.operations.clone() {
+            Some(settings) => Some(operations::api::Interface::bind(settings, &ledger).await?),
+            None => None,
+        };
+        let measured = config.telemetry.operations.is_some()
+            || config.telemetry.otlp.is_some()
+            || !matches!(config.telemetry.logs, operations::config::LogFormat::Off);
+        let gateway = Arc::new(
+            Gateway::new(
+                config_gateway,
+                ledger.clone(),
+                measured.then(|| telemetry.clone()),
+            )
+            .await?,
+        );
         let listener = TcpListener::bind(config.listener)
             .await
             .map_err(|error| ServeError::Bind(error.kind()))?;
-        serve_bound(listener, config.listener, gateway, &mut close_deadline).await
+        if let Some(operational) = operational {
+            let routing = gateway.routing.clone();
+            let ledger = ledger.clone();
+            let instance = format!("{:032x}", gateway.id_prefix);
+            workers.spawn(move |stop| operational.run(routing, telemetry, ledger, instance, stop));
+        }
+        let result = serve_bound(listener, config.listener, gateway, &mut close_deadline).await;
+        let deadline = close_deadline
+            .unwrap_or_else(|| Instant::now() + std::time::Duration::from_millis(100));
+        workers.finish(deadline).await;
+        if let Some(logs) = logs {
+            logs.finish(deadline).await;
+        }
+        result
     }
     .await;
     if let Ok(ledger) = Arc::try_unwrap(ledger) {

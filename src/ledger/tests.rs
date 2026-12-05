@@ -608,3 +608,67 @@ async fn gateway_process_crashes_between_reservation_marker_and_network_send() {
         assert_eq!(count(&ledger).await, 1);
     }
 }
+
+#[tokio::test]
+async fn m4_migration_preserves_a_live_m3_database() {
+    use sqlx::Connection;
+    let directory = private_directory();
+    let cfg = config::read(&write_config(&directory, 1000, 1000)).unwrap();
+    let settings = cfg.ledger.unwrap();
+    let gateway = cfg.gateway.unwrap();
+    let (db, ownership) = open_storage(&settings.path, true).unwrap();
+    let options = SqliteConnectOptions::new()
+        .filename(db)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Full)
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_millis(75));
+    let mut connection = options.connect().await.unwrap();
+    MIGRATIONS.run_to(1, &mut connection).await.unwrap();
+    let before: Option<String> =
+        sqlx::query_scalar("SELECT name FROM sqlite_schema WHERE name='operational_records'")
+            .fetch_optional(&mut connection)
+            .await
+            .unwrap();
+    assert!(before.is_none());
+    connection.close().await.unwrap();
+    let ledger = Ledger {
+        pool: SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap(),
+        config: settings.clone(),
+        _ownership: ownership,
+    };
+    ledger.import_keys(&gateway).await.unwrap();
+    let id = reserve(&ledger, 1, 20, DAY).await.unwrap();
+    ledger.dispatch(&id, DAY).await.unwrap();
+    ledger
+        .finalize(&id, reported(4, 2), true, DAY)
+        .await
+        .unwrap();
+    ledger.close().await;
+    let upgraded = Ledger::open(settings).await.unwrap();
+    assert_eq!(state(&upgraded, &id).await, ("settled".into(), Some(6)));
+    let versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&upgraded.pool)
+            .await
+            .unwrap();
+    assert_eq!(versions, [1, 2]);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM ledger_journal")
+            .fetch_one(&upgraded.pool)
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM operational_records")
+            .fetch_one(&upgraded.pool)
+            .await
+            .unwrap(),
+        0
+    );
+}

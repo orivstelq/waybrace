@@ -85,6 +85,7 @@ impl Transport {
         payload: Vec<u8>,
         expected_type: &str,
         deadline: Instant,
+        dispatch: impl FnOnce(),
     ) -> Result<BoundedResponse, Failure> {
         let started = Instant::now();
         if started >= deadline {
@@ -100,6 +101,7 @@ impl Transport {
             .body(payload)
             .build()
             .map_err(|_| F::Internal)?;
+        dispatch();
         let response = timeout_at(
             deadline.min(started + self.timeouts.upstream_header),
             self.client.execute(request),

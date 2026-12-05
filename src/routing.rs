@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, watch},
     time::{Instant, sleep_until},
@@ -11,6 +11,10 @@ use crate::{
     downstream::{self, Identity, Prepared},
     failure::{Failure, FailureKind as F},
     ledger::{self, Account, Ledger, Reservation},
+    operations::{
+        RequestObservation,
+        replay::{self, Candidate, Choice, Event, Phase, Trace},
+    },
     provider::{ProviderKind, StreamEvent, StreamReader, UsageEvidence},
     transport::{Destination, Transport, TransportError},
 };
@@ -20,6 +24,7 @@ struct Target {
     kind: ProviderKind,
     destination: Destination,
     attempts: u8,
+    max_capacity: usize,
     capacity: Arc<Semaphore>,
     breaker: Arc<Breaker>,
 }
@@ -31,6 +36,7 @@ impl Target {
             kind: config.kind,
             destination: Destination::new(config)?,
             attempts: config.attempts,
+            max_capacity: config.concurrency,
             capacity: Arc::new(Semaphore::new(config.concurrency)),
             breaker: Arc::new(Breaker::new(config.breaker)),
         })
@@ -40,6 +46,7 @@ impl Target {
 struct WireRequest {
     payload: Vec<u8>,
     streaming: bool,
+    fallback: bool,
 }
 
 pub(crate) struct Routing {
@@ -52,44 +59,45 @@ pub(crate) struct Routing {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AttemptId {
-    target: TargetId,
-    ordinal: usize,
+pub(crate) struct AttemptId {
+    pub(crate) target: TargetId,
+    pub(crate) ordinal: usize,
 }
 
-struct Record {
-    id: AttemptId,
-    outcome: Outcome,
-    ended: Instant,
+pub(crate) struct Record {
+    pub(crate) id: AttemptId,
+    pub(crate) outcome: Outcome,
+    pub(crate) ended: Duration,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Availability {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Availability {
     Ready,
     Open,
     Saturated,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Decision {
+pub(crate) enum Decision {
     Dispatch(AttemptId),
-    WaitUntil(Instant),
+    WaitUntil(Duration),
     Skip(Availability),
     Advance,
     Stop(F),
 }
 
-struct DecisionInput<'a> {
-    policy: RoutingPolicy,
-    target: TargetId,
-    target_cap: u8,
-    availability: Availability,
-    history: &'a [Record],
-    now: Instant,
-    deadline: Instant,
+pub(crate) struct DecisionInput<'a> {
+    pub(crate) policy: RoutingPolicy,
+    pub(crate) target: TargetId,
+    pub(crate) target_cap: u8,
+    pub(crate) availability: Availability,
+    pub(crate) history: &'a [Record],
+    pub(crate) now: Duration,
+    pub(crate) deadline: Duration,
 }
 
-fn decide(input: DecisionInput<'_>) -> Decision {
+pub(crate) fn decide(input: DecisionInput<'_>) -> Decision {
     let DecisionInput {
         policy,
         target,
@@ -177,31 +185,78 @@ pub(crate) struct Attempt {
     admission: Option<Admission>,
     _permit: OwnedSemaphorePermit,
     history: Vec<Record>,
+    base: Instant,
+    observer: Option<Arc<RequestObservation>>,
+    target: String,
+    started: Option<Instant>,
+    provider_ok: bool,
+    finished: bool,
 }
 
 impl Attempt {
     fn record(&mut self, outcome: Outcome) {
-        let ended = Instant::now();
-        if let Some(admission) = self.admission.take() {
-            self.breaker.apply(admission, outcome, ended);
+        if self.finished {
+            return;
         }
-        if self
-            .history
-            .last()
-            .is_none_or(|record| record.id != self.id)
-        {
-            self.history.push(Record {
-                id: self.id,
+        self.finished = true;
+        let ended = Instant::now();
+        self.apply_breaker(outcome, ended);
+        let logical = ended.saturating_duration_since(self.base);
+        if let Some(observation) = &self.observer {
+            observation.attempt_end(
+                &self.target,
+                self.id.ordinal,
                 outcome,
-                ended,
-            });
+                logical,
+                self.started
+                    .map(|start| ended.saturating_duration_since(start)),
+                self.provider_ok,
+            );
+        }
+        self.history.push(Record {
+            id: self.id,
+            outcome,
+            ended: logical,
+        });
+    }
+
+    fn apply_breaker(&mut self, outcome: Outcome, now: Instant) {
+        if let Some(admission) = self.admission.take()
+            && let Some(stage) = self.breaker.apply(admission, outcome, now)
+            && let Some(observation) = &self.observer
+        {
+            observation.breaker_transition(&self.target, stage);
         }
     }
 
     pub(crate) fn provider_succeeded(&mut self) {
-        if let Some(admission) = self.admission.take() {
-            self.breaker
-                .apply(admission, Outcome::Succeeded, Instant::now());
+        self.provider_ok = true;
+        self.apply_breaker(Outcome::Succeeded, Instant::now());
+        if let Some(observation) = &self.observer {
+            observation.provider_completed(self.id.ordinal);
+        }
+    }
+
+    fn dispatch(&mut self, fallback: bool, provider: &'static str) {
+        self.started = Some(Instant::now());
+        if let Some(observation) = &self.observer {
+            let retry = self
+                .history
+                .last()
+                .is_some_and(|record| record.id.target == self.id.target);
+            observation.dispatch(
+                &self.target,
+                provider,
+                self.id.ordinal,
+                retry,
+                fallback && !retry,
+            );
+        }
+    }
+
+    fn first_event(&self) {
+        if let (Some(observation), Some(started)) = (&self.observer, self.started) {
+            observation.first_event(&self.target, started.elapsed());
         }
     }
 
@@ -241,6 +296,35 @@ impl Routing {
         })
     }
 
+    pub(crate) fn target_views(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &str,
+            &'static str,
+            usize,
+            usize,
+            Option<crate::breaker::Snapshot>,
+        ),
+    > {
+        self.targets.iter().map(|target| {
+            let breaker = target
+                .breaker
+                .observe(Instant::now())
+                .ok()
+                .map(|(_, state)| state);
+            (
+                target.name.as_str(),
+                target.kind.code(),
+                target.max_capacity,
+                target
+                    .max_capacity
+                    .saturating_sub(target.capacity.available_permits()),
+                breaker,
+            )
+        })
+    }
+
     pub(crate) fn compatible(&self, alias: &AliasConfig, request: &ChatRequest) -> Result<bool, F> {
         for route in &alias.routes {
             let target = self.targets.get(route.target.0).ok_or(F::Internal)?;
@@ -260,38 +344,78 @@ impl Routing {
         context: &downstream::RequestContext,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<axum::response::Response, F> {
+        let observer = context.observation.as_ref();
+        let logical_deadline = context.deadline.saturating_duration_since(context.started);
+        if let Some(observation) = observer {
+            observation.begin_trace(|| {
+                Trace::new(
+                    context.request_id.clone(),
+                    request.model.clone(),
+                    alias
+                        .routes
+                        .iter()
+                        .filter_map(|route| self.targets.get(route.target.0))
+                        .map(|target| Candidate {
+                            target: target.name.clone(),
+                            cap: target.attempts,
+                        })
+                        .collect(),
+                    self.policy,
+                    logical_deadline,
+                )
+            });
+        }
+        let event = |make: &dyn Fn() -> Event| {
+            if let Some(observation) = observer {
+                observation.event(make);
+            }
+        };
         let mut history = Vec::with_capacity(usize::from(self.policy.max_attempts));
         let mut skipped = F::Saturated;
         let identity = Identity::new(context, &request.model);
-        for route in &alias.routes {
+        for (route_index, route) in alias.routes.iter().enumerate() {
             let target = self.targets.get(route.target.0).ok_or(F::Internal)?;
             loop {
                 if *shutdown.borrow() {
                     return Err(F::Cancelled);
                 }
                 let now = Instant::now();
-                let availability = if !target.breaker.available(now)? {
+                let (available, breaker) = target.breaker.observe(now)?;
+                let availability = if !available {
                     Availability::Open
                 } else if target.capacity.available_permits() == 0 {
                     Availability::Saturated
                 } else {
                     Availability::Ready
                 };
-                let id = match decide(DecisionInput {
+                let logical_now = now.saturating_duration_since(context.started);
+                let decision = decide(DecisionInput {
                     policy: self.policy,
                     target: route.target,
                     target_cap: target.attempts,
                     availability,
                     history: &history,
-                    now,
-                    deadline: context.deadline,
-                }) {
+                    now: logical_now,
+                    deadline: logical_deadline,
+                });
+                let choice = Choice::of(decision);
+                if let Some(observation) = observer {
+                    observation.decision(&target.name, choice);
+                    observation.event(|| Event::Decision {
+                        at_ns: replay::nanos(logical_now),
+                        target: target.name.clone(),
+                        available: availability,
+                        breaker,
+                        result: choice,
+                    });
+                }
+                let id = match decision {
                     Decision::Dispatch(id) => id,
                     Decision::WaitUntil(until) => {
                         tokio::select! {
                             biased;
                             _ = shutdown.changed() => return Err(F::Cancelled),
-                            _ = sleep_until(until) => {}
+                            _ = sleep_until(context.started + until) => {}
                         }
                         continue;
                     }
@@ -307,9 +431,17 @@ impl Routing {
                     Decision::Stop(reason) => return Err(reason),
                 };
                 let Ok(permit) = target.capacity.clone().try_acquire_owned() else {
+                    event(&|| Event::Stage {
+                        ordinal: id.ordinal,
+                        phase: Phase::CapacityUnavailable,
+                    });
                     skipped = F::Saturated;
                     break;
                 };
+                event(&|| Event::Stage {
+                    ordinal: id.ordinal,
+                    phase: Phase::CapacityAcquired,
+                });
                 let now = Instant::now();
                 if now >= context.deadline {
                     return Err(F::Timeout);
@@ -320,11 +452,24 @@ impl Routing {
                 let admission = match target.breaker.admit(now) {
                     Ok(admission) => admission,
                     Err(F::Open) => {
+                        event(&|| Event::Stage {
+                            ordinal: id.ordinal,
+                            phase: Phase::BreakerRejected,
+                        });
                         skipped = F::Open;
                         break;
                     }
                     Err(other) => return Err(other),
                 };
+                event(&|| Event::BreakerAdmission {
+                    ordinal: id.ordinal,
+                    generation: admission.0,
+                });
+                if admission.1
+                    && let Some(observation) = observer
+                {
+                    observation.breaker_transition(&target.name, crate::breaker::Stage::HalfOpen);
+                }
                 let attempt_deadline = context.deadline.min(now + self.timeouts.attempt);
                 // Each iteration owns every upstream resource until it either
                 // fails and tears down or transfers ownership to the HTTP body.
@@ -334,6 +479,12 @@ impl Routing {
                     admission: Some(admission),
                     _permit: permit,
                     history,
+                    base: context.started,
+                    observer: observer.cloned(),
+                    target: observer.map_or_else(String::new, |_| target.name.clone()),
+                    started: None,
+                    provider_ok: false,
+                    finished: false,
                 };
                 let payload = target
                     .kind
@@ -358,7 +509,7 @@ impl Routing {
                     output_allowance: max_tokens,
                     exposure,
                 };
-                let durable_id = self
+                let reservation_result = self
                     .ledger
                     .bounded(
                         attempt_deadline,
@@ -368,7 +519,21 @@ impl Routing {
                     .map_err(|error| match error {
                         ledger::Error::BudgetExceeded => F::Budget,
                         _ => F::Ledger,
-                    })?;
+                    });
+                let durable_id = match reservation_result {
+                    Ok(id) => id,
+                    Err(error) => {
+                        if let Some(observation) = observer {
+                            observation.denial(error);
+                        }
+                        attempt.record(Outcome::Failed(error.into()));
+                        return Err(error);
+                    }
+                };
+                event(&|| Event::Stage {
+                    ordinal: id.ordinal,
+                    phase: Phase::Reserved,
+                });
                 #[cfg(test)]
                 ledger::tests::crash_barrier("reserved");
                 if *shutdown.borrow() || Instant::now() >= attempt_deadline {
@@ -392,11 +557,17 @@ impl Routing {
                     )
                     .await
                     .map_err(|_| F::Ledger)?;
+                event(&|| Event::Stage {
+                    ordinal: id.ordinal,
+                    phase: Phase::DispatchMarked,
+                });
                 #[cfg(test)]
                 ledger::tests::crash_barrier("marked");
                 let account = Account {
                     ledger: self.ledger.clone(),
                     id: durable_id,
+                    ordinal: id.ordinal,
+                    observer: observer.cloned(),
                 };
                 let result = if *shutdown.borrow() {
                     Err(F::Cancelled.into())
@@ -406,6 +577,7 @@ impl Routing {
                         WireRequest {
                             payload,
                             streaming: request.stream,
+                            fallback: route_index > 0,
                         },
                         &identity,
                         attempt_deadline,
@@ -462,12 +634,14 @@ impl Routing {
                 wire.payload,
                 wire.streaming,
                 deadline,
+                || attempt.dispatch(wire.fallback, target.kind.code()),
             )
             .await?;
         if wire.streaming {
             let mut reader = StreamReader::new(target.kind, response, self.limits.frame_bytes);
             let first_deadline = deadline.min(Instant::now() + self.timeouts.first_event);
             let first = account.next(&mut reader, first_deadline).await?;
+            attempt.first_event();
             if let StreamEvent::Complete(_, usage) = &first {
                 attempt.provider_succeeded();
                 account.finalize(*usage, true, first_deadline).await?;
@@ -481,6 +655,7 @@ impl Routing {
             let evidence = target.kind.extract_usage(&bytes);
             account.observe(evidence, deadline).await?;
             let completion = target.kind.complete(&bytes)?;
+            attempt.first_event();
             attempt.provider_succeeded();
             account.finalize(evidence, true, deadline).await?;
             let prepared =
@@ -514,11 +689,11 @@ mod tests {
                 target_cap: 2,
                 availability,
                 history,
-                now: Instant::now(),
+                now: start.elapsed(),
                 deadline,
             })
         };
-        let deadline = start + Duration::from_secs(4);
+        let deadline = Duration::from_secs(4);
         assert_eq!(
             eval(TargetId(0), Availability::Open, &history, deadline),
             Decision::Skip(Availability::Open)
@@ -533,11 +708,11 @@ mod tests {
                 kind: F::Throttled,
                 retry_after: Some(Duration::from_secs(1)),
             }),
-            ended: start,
+            ended: Duration::ZERO,
         });
         assert_eq!(
             eval(TargetId(0), Availability::Ready, &history, deadline),
-            Decision::WaitUntil(start + Duration::from_secs(1))
+            Decision::WaitUntil(Duration::from_secs(1))
         );
         tokio::time::advance(Duration::from_secs(1)).await;
         let Decision::Dispatch(id) = eval(TargetId(0), Availability::Ready, &history, deadline)
@@ -548,7 +723,7 @@ mod tests {
         history.push(Record {
             id,
             outcome: Outcome::Failed(F::Server.into()),
-            ended: Instant::now(),
+            ended: start.elapsed(),
         });
         assert_eq!(
             eval(TargetId(0), Availability::Ready, &history, deadline),
@@ -568,7 +743,7 @@ mod tests {
         history.push(Record {
             id,
             outcome: Outcome::Failed(F::Malformed.into()),
-            ended: Instant::now(),
+            ended: start.elapsed(),
         });
         assert_eq!(
             eval(TargetId(2), Availability::Ready, &history, deadline),
@@ -583,7 +758,7 @@ mod tests {
 
     #[test]
     fn bounded_backoff_ignores_unusable_hints_and_never_retries_nontransient_failures() {
-        let now = Instant::now();
+        let now = Duration::ZERO;
         let policy = RoutingPolicy {
             max_attempts: 8,
             initial_delay: Duration::from_millis(600),

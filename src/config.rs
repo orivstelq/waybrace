@@ -8,7 +8,10 @@ use std::time::Duration;
 use serde::Deserialize;
 use thiserror::Error;
 
-use crate::{pricing::LedgerConfig, provider::ProviderKind};
+use crate::{
+    operations::config::Settings as TelemetrySettings, pricing::LedgerConfig,
+    provider::ProviderKind,
+};
 
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 const SCHEMA_VERSION: i64 = 1;
@@ -21,12 +24,15 @@ struct Config {
     listener: Option<String>,
     gateway: Option<GatewaySettings>,
     ledger: Option<LedgerConfig>,
+    #[serde(default)]
+    telemetry: TelemetrySettings,
 }
 
 pub(crate) struct ValidatedConfig {
     pub(crate) listener: SocketAddr,
     pub(crate) gateway: Option<GatewayConfig>,
     pub(crate) ledger: Option<LedgerConfig>,
+    pub(crate) telemetry: TelemetrySettings,
 }
 
 #[derive(Deserialize)]
@@ -338,6 +344,8 @@ pub(crate) enum ConfigError {
     InvalidRouting,
     #[error("Ledger storage, budget, or route pricing configuration is invalid.")]
     InvalidLedger,
+    #[error("Telemetry configuration is invalid.")]
+    InvalidTelemetry,
     #[error("Gateway size or concurrency limits are out of range or contradictory.")]
     InvalidLimits,
     #[error("Gateway timeouts are out of range or contradictory.")]
@@ -370,6 +378,7 @@ impl ConfigError {
             Self::InvalidTargets => "config_invalid_targets",
             Self::InvalidRouting => "config_invalid_routing",
             Self::InvalidLedger => "config_invalid_ledger",
+            Self::InvalidTelemetry => "config_invalid_telemetry",
             Self::InvalidLimits => "config_invalid_limits",
             Self::InvalidTimeouts => "config_invalid_timeouts",
         }
@@ -432,14 +441,18 @@ fn parse(source: &str) -> Result<ValidatedConfig, ConfigError> {
     }) {
         return Err(ConfigError::InvalidLedger);
     }
+    if !config.telemetry.valid(listener, gateway.as_ref()) {
+        return Err(ConfigError::InvalidTelemetry);
+    }
     Ok(ValidatedConfig {
+        telemetry: config.telemetry,
         listener,
         gateway,
         ledger,
     })
 }
 
-fn loopback_socket(input: &str) -> Option<SocketAddr> {
+pub(crate) fn loopback_socket(input: &str) -> Option<SocketAddr> {
     let address: SocketAddr = input.parse().ok()?;
     (address.ip().is_loopback()
         && address.port() != 0
@@ -479,7 +492,7 @@ fn mock_endpoint(input: &str, kind: ProviderKind, listener: SocketAddr) -> Optio
     reqwest::Url::parse(&format!("http://{address}{path}")).ok()
 }
 
-fn env_name(env: &str) -> bool {
+pub(crate) fn env_name(env: &str) -> bool {
     env.len() <= 128
         && env
             .bytes()

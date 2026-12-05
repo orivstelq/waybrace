@@ -7,11 +7,10 @@ failover, durable budget accounting, and deterministic reliability testing.
 
 ## Status
 
-M3 serves authenticated text chat and model discovery through local OpenAI,
-Anthropic, and Ollama protocol mocks. SQLite records admission, provider
-attempts, native usage evidence, and unresolved exposure. Public provider
-dispatch remains disabled pending connection-time destination enforcement
-and a release security review. [V1 specification](SPEC.md)
+M4 adds local operational metrics, structured diagnostics, routing inspection,
+offline replay, and a read-only terminal monitor to the accounted gateway.
+OpenAI, Anthropic, and Ollama traffic stays on explicitly configured loopback
+mock endpoints. Optional OTLP export also uses an explicit loopback endpoint. [V1 specification](SPEC.md)
 
 ## Install from source
 
@@ -63,7 +62,7 @@ Consumers should match fields by name. Configuration error codes are
 `config_invalid_credential_reference`, `config_invalid_models`,
 `config_invalid_keys`, `config_invalid_limits`, and
 `config_invalid_timeouts`, `config_invalid_targets`, `config_invalid_routing`,
-and `config_invalid_ledger`. Static validation performs no ledger writes.
+`config_invalid_ledger`, and `config_invalid_telemetry`. Static validation performs no ledger writes.
 Help, version, and argument errors use plain text.
 Output is uncolored in both modes.
 
@@ -85,13 +84,15 @@ workdir=$(mktemp -d)
 cp waybrace.example.toml "$workdir/gateway.toml"
 export WAYBRACE_MOCK_TOKEN="$(python3 -c 'import secrets; print("wb_mock_" + secrets.token_hex(32))')"
 export WAYBRACE_ANTHROPIC_MOCK_TOKEN="$(python3 -c 'import secrets; print("wb_anthropic_" + secrets.token_hex(32))')"
+export WAYBRACE_OPERATIONS_TOKEN="$(python3 -c 'import secrets; print("wb_ops_" + secrets.token_hex(32))')"
+printf 'Authorization: Bearer %s\n' "$WAYBRACE_OPERATIONS_TOKEN" > "$workdir/ops.header"
 waybrace check-config --config "$workdir/gateway.toml"
 waybrace keys --config "$workdir/gateway.toml" create --id local \
   --alias demo --alias anthropic-demo --alias ollama-demo --alias fallback-demo \
   > "$workdir/key"
 { printf 'Authorization: Bearer '; cat "$workdir/key"; } > "$workdir/gateway.header"
 rm "$workdir/key"
-python3 scripts/mock_openai.py &
+python3 scripts/mock_openai.py --scenario retry --seed 42 &
 mock_pid=$!
 waybrace serve --config "$workdir/gateway.toml" &
 gateway_pid=$!
@@ -114,18 +115,46 @@ curl --noproxy '*' -fsSN --header "@$workdir/gateway.header" \
   --header 'Content-Type: application/json' \
   --data '{"model":"ollama-demo","messages":[{"role":"user","content":"Hello"}],"stream":true}' \
   http://127.0.0.1:8080/v1/chat/completions
+```
+
+Collect an accounted fallback request ID and inspect its completed record.
+The recorder writes asynchronously. The export loop allows a bounded wait.
+
+```sh
+curl --noproxy '*' -fsS --header "@$workdir/gateway.header" \
+  --header 'Content-Type: application/json' --dump-header "$workdir/reply.headers" \
+  --data '{"model":"fallback-demo","messages":[{"role":"user","content":"Hello"}]}' \
+  http://127.0.0.1:8080/v1/chat/completions
+request_id=$(awk 'tolower($1) == "x-request-id:" { sub(/\r$/, "", $2); print $2 }' "$workdir/reply.headers")
+curl --noproxy '*' -fsS --header "@$workdir/ops.header" http://127.0.0.1:9098/metrics
+waybrace inspect "$request_id" --config "$workdir/gateway.toml" --output json
+for attempt in $(seq 1 20); do
+  if waybrace inspect "$request_id" --config "$workdir/gateway.toml" --trace \
+      > "$workdir/routing.json"; then
+    break
+  fi
+  sleep 0.1
+done
+waybrace replay "$workdir/routing.json" --output json
+waybrace top --config "$workdir/gateway.toml"
+```
+
+Quit the monitor with `q`, then stop both processes and inspect the ledger.
+
+```sh
 kill -TERM "$gateway_pid"
 wait "$gateway_pid"
 kill -TERM "$mock_pid"
 wait "$mock_pid" || true
-unset WAYBRACE_MOCK_TOKEN WAYBRACE_ANTHROPIC_MOCK_TOKEN
-rm "$workdir/gateway.header"
+unset WAYBRACE_MOCK_TOKEN WAYBRACE_ANTHROPIC_MOCK_TOKEN WAYBRACE_OPERATIONS_TOKEN
+rm "$workdir/gateway.header" "$workdir/ops.header"
 waybrace ledger --config "$workdir/gateway.toml" summary --output json
 waybrace ledger --config "$workdir/gateway.toml" unresolved --output json
 ```
 
 The first request returns `401`. The model list contains the key's allowed
-aliases only. `fallback-demo` makes two OpenAI attempts against the fixture's
+aliases only. The seed-42 fixture rejects the first `demo` dispatch with HTTP
+429 and answers its retry. `fallback-demo` makes two OpenAI attempts against the fixture's
 deliberately unavailable model and completes through Anthropic.
 
 ## Chat request and provider support
@@ -337,9 +366,18 @@ waybrace keys --config "$workdir/gateway.toml" revoke --id local
 Supported reconciliation reasons are `provider-confirmed`,
 `invoice-reviewed`, and `operator-waiver`. Conflicting repeated adjustments
 are rejected. Lists accept an exclusive `--after` cursor and a limit up
-to 200. No unresolved attempts are deleted automatically. Public HTTPS,
-persisted routing traces and telemetry remain staged in the specification.
+to 200. No unresolved attempts are deleted automatically. Public HTTPS and complete-system stress validation remain release-hardening work.
 [V1 specification](SPEC.md)
+
+## Local operations
+
+The example opts into structured text diagnostics and the authenticated
+operational listener. Existing M3 configurations can omit those sections.
+Use JSON logs for automated collection. The separate operational port also
+serves Prometheus metrics, live snapshots, and bounded inspection. OpenTelemetry
+export requires an explicit local OTLP HTTP/protobuf collector. See the
+command behavior, metric definitions, retention limits and monitor key
+bindings in the [operational contract](docs/operations.md).
 
 ## Development checks
 

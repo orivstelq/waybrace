@@ -2,7 +2,8 @@ use std::time::Duration;
 
 use crate::api_error::ApiError;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum FailureKind {
     Transport,
     Timeout,
@@ -21,7 +22,10 @@ pub(crate) enum FailureKind {
     Ledger,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, thiserror::Error, serde::Deserialize, serde::Serialize,
+)]
+#[serde(deny_unknown_fields)]
 #[error("Upstream attempt failed.")]
 pub(crate) struct Failure {
     pub(crate) kind: FailureKind,
@@ -38,6 +42,26 @@ impl From<FailureKind> for Failure {
 }
 
 impl FailureKind {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Transport => "transport",
+            Self::Timeout => "timeout",
+            Self::Throttled => "throttled",
+            Self::Server => "server",
+            Self::Authentication => "authentication",
+            Self::Capability => "capability",
+            Self::Malformed => "malformed",
+            Self::Unsupported => "unsupported",
+            Self::NativeError => "native_error",
+            Self::Saturated => "saturated",
+            Self::Open => "open",
+            Self::Cancelled => "cancelled",
+            Self::Internal => "internal",
+            Self::Budget => "budget",
+            Self::Ledger => "ledger",
+        }
+    }
+
     pub(crate) fn retryable(self) -> bool {
         matches!(self, Self::Transport | Self::Throttled | Self::Server)
     }

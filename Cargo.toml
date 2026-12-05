@@ -9,13 +9,21 @@ repository = "https://github.com/orivstelq/waybrace"
 publish = false
 
 [dependencies]
+async-trait = "0.1.89"
 async-stream = "0.3.6"
 axum = { version = "0.8.9", default-features = false, features = ["json"] }
 clap = { version = "4.6.10", default-features = false, features = ["derive", "help", "std", "usage"] }
+crossterm = { version = "0.29.0", default-features = false, features = ["events"] }
 getrandom = "0.4.3"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.0", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+opentelemetry = { version = "0.31.0", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.31.0", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.31.0", default-features = false, features = ["trace", "http-proto"] }
+opentelemetry-http = { version = "0.31.0", default-features = false }
+prometheus = { version = "0.14.0", default-features = false }
+ratatui = { version = "0.30.0", default-features = false, features = ["crossterm", "crossterm_0_29"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -26,6 +34,8 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = { version = "1.2.3", default-features = false, features = ["parse", "serde"] }
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.22", default-features = false, features = ["fmt", "json"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

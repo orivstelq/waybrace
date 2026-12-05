@@ -203,3 +203,30 @@ IDs and allowed aliases. Requiring an explicit digest import makes M2
 migration auditable. Revocation preserves historical attribution and
 persists through later imports. Generated plaintext goes only to issuance
 stdout, which the operator must protect.
+
+## M4 operational boundary
+
+Give the running gateway a second authenticated loopback listener with GET
+routes and SQLite connections opened read-only. That preserves M3's offline
+ownership rule and gives live snapshots separate connection and query
+limits. The financial ledger remains the only source for durable budget
+totals. Snapshot refresh does not lock subsystems together.
+
+Log submission, OTLP submission, and record persistence use separate bounded
+queues. Record writes use one connection and zero busy wait. This limits
+writer contention while keeping the ledger and operational migration in the
+operator's existing SQLite database. A saturated recorder drops work and
+exposes an observed drop count. Startup and request accounting keep their
+existing fail-closed behavior.
+
+Replay serializes the same pure routing function's observed inputs using
+request-relative durations. Keeping a second policy interpreter or
+replaying providers would introduce drift and rely on live state. The
+record carries ordered evidence of whether an actual send started and
+whether the downstream response was handed off. Historical request records
+do not capture concurrent global breaker execution.
+
+The monitor attaches to the live interface through one bounded ID or snapshot
+request at a time. The terminal mode guard handles normal exit, recoverable
+errors, and unwinding. An unresponsive gateway leaves the last snapshot
+visible with its age and disconnection status.

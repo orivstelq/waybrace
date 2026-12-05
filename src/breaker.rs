@@ -6,20 +6,51 @@ use crate::{
     failure::{Failure, FailureKind as F},
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(
+    rename_all = "snake_case",
+    tag = "kind",
+    content = "failure",
+    deny_unknown_fields
+)]
 pub(crate) enum Outcome {
     Succeeded,
     Failed(Failure),
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Admission(u64);
+pub(crate) struct Admission(pub(crate) u64, pub(crate) bool);
 
 #[derive(Clone, Copy)]
 enum Phase {
     Closed,
     Open { since: Instant },
     HalfOpen,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Stage {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+impl Stage {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::Open => "open",
+            Self::HalfOpen => "half_open",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Snapshot {
+    pub(crate) stage: Stage,
+    pub(crate) generation: u64,
 }
 
 struct State {
@@ -55,9 +86,25 @@ impl Breaker {
         }
     }
 
-    pub(crate) fn available(&self, now: Instant) -> Result<bool, F> {
+    pub(crate) fn observe(&self, now: Instant) -> Result<(bool, Snapshot), F> {
         let state = self.state.lock().map_err(|_| F::Internal)?;
-        Ok(self.eligible(state.phase, now))
+        let stage = match state.phase {
+            Phase::Closed => Stage::Closed,
+            Phase::Open { .. } => Stage::Open,
+            Phase::HalfOpen => Stage::HalfOpen,
+        };
+        Ok((
+            self.eligible(state.phase, now),
+            Snapshot {
+                stage,
+                generation: state.generation,
+            },
+        ))
+    }
+
+    #[cfg(test)]
+    fn available(&self, now: Instant) -> Result<bool, F> {
+        self.observe(now).map(|(available, _)| available)
     }
 
     pub(crate) fn admit(&self, now: Instant) -> Result<Admission, F> {
@@ -65,18 +112,24 @@ impl Breaker {
         if !self.eligible(state.phase, now) {
             return Err(F::Open);
         }
-        if matches!(state.phase, Phase::Open { .. }) {
+        let probe = matches!(state.phase, Phase::Open { .. });
+        if probe {
             state.phase = Phase::HalfOpen;
         }
-        Ok(Admission(state.generation))
+        Ok(Admission(state.generation, probe))
     }
 
-    pub(crate) fn apply(&self, admission: Admission, outcome: Outcome, now: Instant) {
+    pub(crate) fn apply(
+        &self,
+        admission: Admission,
+        outcome: Outcome,
+        now: Instant,
+    ) -> Option<Stage> {
         let Ok(mut state) = self.state.lock() else {
-            return;
+            return None;
         };
         if state.generation != admission.0 {
-            return;
+            return None;
         }
         let (phase, clear) = match (state.phase, outcome) {
             (Phase::HalfOpen, Outcome::Succeeded) => (Phase::Closed, true),
@@ -85,7 +138,7 @@ impl Breaker {
                 let failed = match outcome {
                     Outcome::Succeeded => false,
                     Outcome::Failed(error) if error.kind.breaker_failure() => true,
-                    Outcome::Failed(_) => return,
+                    Outcome::Failed(_) => return None,
                 };
                 if state.window.len() == self.config.window
                     && state.window.pop_front() == Some(true)
@@ -95,11 +148,11 @@ impl Breaker {
                 state.window.push_back(failed);
                 state.failures += usize::from(failed);
                 if state.failures < self.config.threshold {
-                    return;
+                    return None;
                 }
                 (Phase::Open { since: now }, false)
             }
-            (Phase::Open { .. }, _) => return,
+            (Phase::Open { .. }, _) => return None,
         };
         state.phase = phase;
         // Wrapping requires 2^64 actual transitions on this individual target.
@@ -108,6 +161,11 @@ impl Breaker {
             state.window.clear();
             state.failures = 0;
         }
+        Some(match phase {
+            Phase::Closed => Stage::Closed,
+            Phase::Open { .. } => Stage::Open,
+            Phase::HalfOpen => Stage::HalfOpen,
+        })
     }
 }
 

@@ -17,6 +17,8 @@ use tokio::time::Instant;
 pub(crate) struct RequestContext {
     pub(crate) request_id: String,
     pub(crate) deadline: Instant,
+    pub(crate) started: Instant,
+    pub(crate) observation: Option<std::sync::Arc<crate::operations::RequestObservation>>,
     pub(crate) created: u64,
 }
 
@@ -134,6 +136,7 @@ impl PreparedStream {
             selected.finish(Outcome::Succeeded);
         }
         let body = async_stream::stream! {
+            if terminal { account.stream_terminal(); }
             yield Ok::<_,Failure>(first);
             // Let Hyper flush the initial headers and data even if a later
             // malformed event already shares the upstream socket buffer.
@@ -142,6 +145,7 @@ impl PreparedStream {
                 let event=match account.next(reader,deadline).await{
                     Ok(event)=>event,
                     Err(error)=>{
+                        account.stream_error();
                         selected.finish(Outcome::Failed(error));
                         let error=if error.kind!=F::Ledger && account.finalize(UsageEvidence::Unknown,false,deadline).await.is_err(){
                             F::Ledger.into()
@@ -155,15 +159,23 @@ impl PreparedStream {
                     _=>None,
                 };
                 if let Some(usage)=terminal_usage{
+                    if let Some(attempt) = &mut selected.attempt {
+                        attempt.provider_succeeded();
+                    }
                     selected.finish(Outcome::Succeeded);
                     if let Err(error)=account.finalize(usage,true,deadline).await{
+                        account.stream_error();
                         yield Err(error);
                         break;
                     }
                 }
                 match encode_event(event,&identity,false,&mut remaining){
-                    Ok((bytes,_))=>yield Ok(bytes),
+                    Ok((bytes,finished))=>{
+                        if finished { account.stream_terminal(); }
+                        yield Ok(bytes);
+                    }
                     Err(error)=>{
+                        account.stream_error();
                         selected.finish(Outcome::Failed(error));
                         let error=if terminal_usage.is_none() && account.finalize(UsageEvidence::Unknown,false,deadline).await.is_err(){
                             F::Ledger.into()

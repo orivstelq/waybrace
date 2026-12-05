@@ -35,7 +35,7 @@ fn help_lists_only_implemented_commands_and_is_uncolored() {
     assert!(help.contains("--version"));
     assert!(!help.contains('\x1b'));
     for command in ["top", "inspect", "replay"] {
-        assert!(!help.split_ascii_whitespace().any(|word| word == command));
+        assert!(help.split_ascii_whitespace().any(|word| word == command));
     }
 
     let output = waybrace()

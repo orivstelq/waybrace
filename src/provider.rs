@@ -72,6 +72,7 @@ impl ProviderKind {
         payload: Vec<u8>,
         stream: bool,
         deadline: Instant,
+        dispatch: impl FnOnce(),
     ) -> Result<BoundedResponse, Failure> {
         let content_type = match (self, stream) {
             (_, false) => "application/json",
@@ -79,7 +80,7 @@ impl ProviderKind {
             (_, true) => "text/event-stream",
         };
         transport
-            .post(destination, payload, content_type, deadline)
+            .post(destination, payload, content_type, deadline, dispatch)
             .await
     }
 

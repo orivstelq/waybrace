@@ -276,35 +276,50 @@ the last durable conservative state intact.
 
 ## Observability and request inspection
 
-Use tracing events with stable event names and fields for timestamps, request
-and attempt IDs, bounded provider and alias identifiers, duration, outcome,
-and failure class. Prometheus exports counters, gauges, and histograms
-for admission, attempts, breakers, latency, and usage status. Bound labels
-to fixed enumerations and configured identities. Keep request and key IDs
-out of metric labels. Optional OpenTelemetry export uses the same allowlisted
-fields and a bounded exporter queue that drops telemetry under pressure.
+M4 emits allowlisted tracing events to a bounded stderr queue. Prometheus
+uses fixed label categories and configured target identities. Provider
+completion, downstream connection delivery, and ledger finalization are
+observed separately. Optional OTLP HTTP/protobuf uses bounded batching and
+the validated loopback collector. Tracing, scraping, and export are
+observational and cannot authorize dispatch or settle exposure.
 
-Request inspection exposes sanitized decision and accounting metadata with
-bounded retention and query sizes. Never emit credentials, prompts, response
-text, request bodies, authorization headers, arbitrary URLs, raw upstream
-errors, or parser diagnostics containing user input. Reject or map provider
-strings before they reach logs or labels.
+The local operational interface is opt-in and binds a separate loopback
+listener. It authenticates with a distinct high-entropy credential. GET
+routes expose only metrics, a versioned snapshot, bounded inspection, and
+complete replay records. Financial reads use open-read-only SQLite
+connections owned by the serving process. Snapshot components are sampled
+independently. Missing values are explicit. Prompts, response text, raw
+errors, provider endpoints, and all credential material are excluded.
+
+Migration 0002 creates a separate operational table in the ledger
+database. The owned recorder performs short, best-effort writes from a
+bounded queue after request teardown. Limits apply to events, bytes, record
+count, maximum age, cleanup batches, and queries. Expiry affects only
+operational history. Accounting-only inspection distinguishes surviving
+ledger rows from missing operational records.
 
 ## Replay and fault simulation
 
-Persist a schema-versioned decision record with normalized decision inputs,
-ordered candidates, policy revision and effective values, breaker and
-admission observations, classified outcomes, logical times, and the seed and
-randomness algorithm version when applicable. Represent provider outcomes
-as typed events. Decisions are pure functions of these inputs and do not
-read wall time, fetch data, or access the live ledger. Freeze event order
-and tie-break rules in the record. Replay compares decisions for identical
-inputs and refuses incompatible schemas or missing inputs.
+Schema 1 captures algorithm 1's effective policy, ordered candidates,
+availability and breaker generation observations, and classified outcomes
+in event order. Logical time uses nanoseconds since request acceptance.
+Policy dispatch, capacity acquisition, breaker admission, reservation,
+dispatch marking, and starting the outbound HTTP call are separate
+events. Completion and downstream delivery are recorded independently.
+Oversized, truncated, incompatible, or otherwise unverifiable traces
+cannot be exported as replayable.
 
-Use controlled development and test scenarios against local mocks to inject
-delays, connect failures, status failures, interrupted streams, and bounded
-resource pressure. Exclude fault controls from production ingress and
-require explicit opt-in in the development or test harness.
+Replay reconstructs the observed inputs and runs the production pure
+routing function. It reports the first divergent event. It reproduces
+request-local policy decisions for those inputs. Cross-request breaker
+scheduling, model output, network timing, and provider receipt remain
+outside the replay guarantee.
+
+Seeded local mock plans support status failures, framing faults, delayed
+streams, interruptions, and recovery scenarios. Controls belong to the
+development fixture, with no production ingress controls. The versioned
+seed algorithm reproduces planned faults and fragmentation widths.
+Concurrent observations still depend on runtime scheduling.
 
 ## Configuration
 
@@ -331,7 +346,9 @@ limits, pricing coverage for all routed targets and models, and at least one
 active persistent key. Optional per-key budget overrides use stable IDs.
 M1/M2 static digests require explicit offline import. Static checking does
 not open or modify a database. A restart applies configuration changes.
-Public HTTPS, retention policy and telemetry settings remain future work.
+M4 adds opt-in telemetry, a separately validated operational listener, and
+bounded operational retention. Financial retention and public HTTPS remain
+release-hardening concerns. [Operational contract](docs/operations.md)
 
 ## CLI and TUI
 
@@ -348,11 +365,12 @@ sanitized `message`. Help, version, and invocation errors use plain text.
 Offline `keys --config PATH` supports `create`, `import`, `list`, and
 `revoke`. Create emits the key once. Offline `ledger --config PATH` provides
 `summary`, `unresolved`, and `reconcile`. Read commands never emit digests
-or keys. Planned commands include `inspect`, `replay`, and `top`.
-Read-only monitoring
-uses a dedicated read-only interface with bounded refresh and query sizes.
-Show known state and actual measurements. Mark unavailable values explicitly.
-Never call a mutation from the monitor.
+or keys. `inspect REQUEST_ID --config PATH` retrieves sanitized metadata
+from the live operational listener. `--trace` writes a complete portable
+record to stdout. `replay TRACE_FILE` verifies it offline and returns 3 for
+divergence. `top --config PATH` is the read-only Ratatui monitor, with one
+outstanding fetch, a bounded refresh interval, and explicit stale state.
+[Operational contract](docs/operations.md)
 
 ## Security invariants and coverage
 
@@ -374,13 +392,13 @@ environment proxy settings or accept client-supplied outbound headers.
 | WB-INV-003 | Concurrent admission never reserves beyond the available configured budget. | M3 implemented | Independent SQLite writers and concurrent socket requests compete for atomic instance and key allowances. |
 | WB-INV-004 | Ledger settlement is idempotent. | M3 implemented | Tests repeat terminal settlement and reconciliation, preserve conflicting evidence and verify exact charge. |
 | WB-INV-005 | Uncertain provider liabilities survive restart. | M3 implemented | Local subprocess kills cover reservation, marker, network dispatch, committed streaming and completed settlement. Recovery preserves attribution and never resends. |
-| WB-INV-006 | Operational logs, metrics, and persisted routing traces omit credentials and prompt content. | Partial | M2 tests sanitized API errors and protocol credentials. M3 stores bounded metadata only. Metrics and persisted traces remain pending M4. |
+| WB-INV-006 | Operational logs, metrics, and persisted routing traces omit credentials and prompt content. | M4 implemented for supported surfaces | Real sockets check structured JSON and text logs, metrics, snapshots, inspections, exports, SQLite, and local OTLP payloads. Terminal rendering uses the same typed snapshot and sanitized fields. |
 | WB-INV-007 | Circuit breaker recovery probes remain bounded under concurrency. | M2 implemented | Threaded and socket tests admit exactly one probe and show that stale outcomes cannot overwrite recovered state. |
 | WB-INV-008 | Cancellation has a defined upstream cancellation, cleanup, and usage reconciliation path. | M3 implemented for local ledger | Socket teardown drops local upstream work. A committed marker retains exposure across cancellation and restart until settlement or offline reconciliation. Provider-side cancellation and exact billing remain unverified. |
-| WB-INV-009 | Identical recorded decision inputs, policy, logical clock inputs, and seed yield identical replay decisions. | Partial | Paused-clock tests verify pure deterministic routing decisions and deadlines. Recorded replay is pending M4. |
+| WB-INV-009 | Identical recorded decision inputs, policy, logical clock inputs, and seed yield identical replay decisions. | M4 implemented for request-local policy | Tests verify repeated output, divergence, invalid records, retry, fallback, unavailable targets, an admission race and deadline. Global concurrent scheduling is excluded. |
 | WB-INV-010 | A client cannot choose arbitrary upstream URLs. | M2 loopback policy implemented | Tests cover native paths, rejected external destinations and overrides, redirects, proxy bypass, and protocol-specific credentials. Public HTTPS enforcement is pending. |
-| WB-INV-011 | Operational monitoring cannot mutate gateway state. | Pending | Pending. M4 verifies read-only monitor operations and database access. |
-| WB-INV-012 | Queues, buffers, retries, request bodies, and relevant concurrency have explicit bounds. | Partial | M2 tests transport and admission bounds. M3 bounds SQLx connections, queues, wait times, recovery batches and CLI result limits. Later subsystems and stress testing are pending. |
+| WB-INV-011 | Operational monitoring cannot mutate gateway state. | M4 implemented | Socket tests isolate listeners and reject unauthorized access, mutation methods and arbitrary query input. Reading goes through a bounded SQLite read-only connection pool. |
+| WB-INV-012 | Queues, buffers, retries, request bodies, and relevant concurrency have explicit bounds. | Partial | Tests cover transport and ledger bounds plus operational queue drops, retention, bounded replay, and export deadlines. Complete-system stress testing remains M5. |
 
 ## Milestone acceptance
 
