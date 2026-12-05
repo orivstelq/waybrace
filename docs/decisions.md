@@ -53,3 +53,63 @@ lockfile. Run RustSec audit and Cargo Deny for dependency advisories and graph
 policy. Limit sources to crates.io, require an explicit permissive license
 allowlist, and flag duplicate dependency versions for review. Pin checkout
 and security tool versions. Refresh advisory data when CI runs.
+
+## M1 HTTP connection ownership
+
+Use an Axum router through Tower on individually owned Hyper HTTP/1
+connections. This gives the accept loop a finite connection cap, explicit
+header limits, a separate authenticated request permit, and a shutdown
+deadline. Each task owns its socket and permit through response teardown.
+A watchdog also supervises the transport because downstream backpressure
+can prevent a response-body timer from being polled. Connections serve one
+request each. This trades connection reuse for a simpler M1 lifetime and
+idle-ingress bound.
+
+Deserialize chat bodies into strict types in one pass. A generic JSON value
+would discard duplicate keys before validation. Keep adapter status and
+parser errors at the boundary and emit only the gateway's error codes.
+Use a process-random prefix and a monotonic counter for unique observable
+request IDs without embedding client input or credential identifiers.
+
+## M1 loopback transport and credentials
+
+The development endpoint is explicitly marked as a mock by its configuration
+table. Build its URL from a validated literal loopback socket and fixed path.
+Use a synthetic credential prefix and reject any other value before binding.
+Disable redirects, ambient proxies, connection reuse, and retry. These
+restrictions keep development outside external billing paths. The operator
+controls the local process bound at the configured address.
+
+Use offline 256-bit random gateway keys with SHA-256 digests and fixed-length
+constant-time comparisons across the bounded registry. Key IDs and alias
+permissions live in the static config. A password KDF would add online and
+operator cost for secrets already generated with 256 bits of entropy. Key
+management and a production credential lifecycle remain later work.
+
+## M1 streaming commitment
+
+The adapter retains one bounded validated first event before handing headers
+to Hyper. Comments, heartbeats, and role-only chunks carry no client text.
+An empty completion becomes meaningful when both its finish reason and
+terminal marker are valid. Hold the normalized finish and usage until that
+marker. After commitment the pull-driven body aborts on error. A body error
+cannot be turned into a new response or additional upstream attempt.
+Cancellation drops the local response and socket. M1 has no durable
+usage reconciliation.
+
+## M1 dependencies
+
+| Dependency | Purpose |
+| --- | --- |
+| `tokio` | Sockets, runtime, deadlines, request permits, and task and signal ownership. Test-only features drive subprocesses and paused time. |
+| `axum`, `tower` | Routes, HTTP JSON interfaces, and request service dispatch. Tower's test-only filter injects a stalled connector for a deterministic timeout test. |
+| `hyper`, `hyper-util` | HTTP/1 connection lifecycle, bounded header parsing, and Tokio socket and timer adapters. |
+| `reqwest` | Local HTTP POST and bounded response reads. Enable JSON serialization and leave TLS and automatic proxy features disabled. |
+| `http-body-util` | Classify a saturated ingress body as HTTP 413. |
+| `async-stream` | Convert the bounded SSE state machine into a pull-driven response body. |
+| `getrandom`, `sha2`, `subtle` | Generate request ID entropy, hash gateway credentials, and compare digests in constant time. |
+
+The dependency policy permits BSD-3-Clause for Axum's router dependency
+and the constant-time comparison library. The two transitive `syn`
+versions arise from incompatible derive dependencies and remain visible
+as a Cargo Deny warning.

@@ -5,11 +5,11 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum, error::ErrorKind};
 use serde_json::json;
 
-use crate::config;
+use crate::{config, server};
 
 #[derive(Parser)]
 #[command(version, disable_help_subcommand = true)]
-#[command(about = "Validate Waybrace gateway configuration")]
+#[command(about = "Waybrace gateway for explicitly configured local mocks")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -26,6 +26,12 @@ enum Command {
         #[arg(long, value_enum, default_value = "text")]
         output: Output,
     },
+    /// Run the gateway on the configured loopback listener
+    Serve {
+        /// Path to the TOML configuration file
+        #[arg(long, value_name = "PATH")]
+        config: PathBuf,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -35,13 +41,20 @@ enum Output {
 }
 
 pub(crate) fn run() -> ExitCode {
-    let Command::CheckConfig { config, output } = match Cli::try_parse() {
+    let command = match Cli::try_parse() {
         Ok(cli) => cli.command,
         Err(error) => return handle_cli_error(error),
     };
+    match command {
+        Command::CheckConfig { config, output } => check_config(&config, output),
+        Command::Serve { config } => serve(&config),
+    }
+}
 
-    match config::read_listener(&config) {
-        Ok(listener) => {
+fn check_config(path: &std::path::Path, output: Output) -> ExitCode {
+    match config::read(path) {
+        Ok(config) => {
+            let listener = config.listener;
             let mut stdout = io::stdout().lock();
             let result = match output {
                 Output::Text => writeln!(stdout, "Configuration valid (listener {listener})."),
@@ -67,6 +80,33 @@ pub(crate) fn run() -> ExitCode {
                     json!({"status": "error", "code": error.code(), "message": error.to_string()})
                 ),
             };
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn serve(path: &std::path::Path) -> ExitCode {
+    let config = match config::read(path) {
+        Ok(config) => config,
+        Err(error) => {
+            let _ = writeln!(io::stderr(), "{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            let _ = writeln!(io::stderr(), "Cannot initialize the gateway runtime.");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(server::serve(config)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let _ = writeln!(io::stderr(), "{error}");
             ExitCode::FAILURE
         }
     }

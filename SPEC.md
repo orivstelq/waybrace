@@ -40,6 +40,25 @@ Do not infer identity from forwarded headers. Keep metrics and administrative
 access local and separately authorized. Run with a dedicated OS identity and
 restrict access to configuration, environment secrets, database, and backups.
 
+### M1 and M2 development egress gate
+
+Until M3 implements durable admission, the executable may dispatch only to
+explicitly configured local mocks. M1 accepts a fixed HTTP path on a literal
+loopback IP and explicit port. It rejects DNS names, non-loopback addresses,
+HTTPS, userinfo, URL suffixes, and the gateway's own listener. An upstream
+credential must be a mock-format token resolved at startup. Use freshly
+generated local values. Gateway keys use a separate format and are never
+forwarded to the mock. The local host and the service bound to the configured
+mock address remain within the operator's trust boundary.
+
+Public HTTPS will require an approved origin, validation of every candidate
+address, and a connector that dials only an approved address selected from the
+validated resolution. Preserve the configured host in the HTTP authority and
+TLS SNI and keep normal certificate validation. Repeat validation on new
+resolution and prevent reuse across incompatible destination policies. Keep
+redirects disabled and bypass ambient proxies. M1 exercises the literal-IP
+path. Public HTTPS connector enforcement remains pending.
+
 ## Client API
 
 - `POST /v1/chat/completions` accepts JSON with a configured `model` alias, a
@@ -47,9 +66,9 @@ restrict access to configuration, environment secrets, database, and backups.
   plain string content, optional boolean `stream` defaulting to false, and
   optional positive integer `max_tokens`. System messages form an initial
   prefix. Apply the alias limits to message count, input size, and output
-  tokens, and require a user message. Use the configured output cap when the
-  client omits `max_tokens`. Validate the documented role and ordering
-  constraints for every eligible adapter before selecting an attempt.
+  tokens. Require a user message and reject assistant messages before the
+  first user message. Use the configured output cap when the client omits
+  `max_tokens`. Validate role and ordering constraints before dispatch.
 - Reject unsupported fields and features, including tools, multimodal content,
   extra choices, and unimplemented tuning and streaming options. Reject
   unknown aliases and duplicate JSON fields with sanitized errors.
@@ -68,6 +87,7 @@ restrict access to configuration, environment secrets, database, and backups.
   413 for oversized requests, and 429 for key limits. Use 502 for unusable
   provider responses, 503 for capacity or provider availability, and 504
   for expired upstream deadlines. Use 500 for internal invariant failures.
+  Use 408 when a request body takes its entire request budget to arrive.
   Emit bounded `Retry-After` only when a delay is known.
 
 ## Layers and provider adapters
@@ -237,16 +257,24 @@ require explicit opt-in in the development or test harness.
 
 ## Configuration
 
-M0 accepts a UTF-8 TOML regular file up to 64 KiB, with required integer
+Accept a UTF-8 TOML regular file up to 64 KiB, with required integer
 `version = 1` and optional `listener`. The listener is a literal IPv4 or
 bracketed IPv6 loopback socket address with a nonzero port. It defaults to
 `127.0.0.1:8080`. Reject unknown keys, missing versions, unsupported versions,
 malformed TOML, invalid types, disallowed addresses, and oversized files.
-`check-config` reads the operator-supplied file and opens no listener.
+`check-config` performs static validation of the operator-supplied file.
+The M0 minimal document remains valid for this command.
+
+M1 serving requires the `gateway` table. It contains a local mock endpoint
+and credential environment reference, a bounded mapping of aliases to
+upstream identifiers, and a bounded registry of key IDs, SHA-256 digests,
+and allowed aliases. Runtime secret resolution happens separately before
+binding. Optional limits and timeouts have finite defaults. Validate their
+range and relationships before binding. See [README.md](README.md) for the
+schema, provisioning procedure, and defaults.
 
 Later milestones extend the versioned schema with named provider endpoints,
-secret environment-variable references, alias and target lists, limit and
-timeout settings, breaker thresholds, integer price and budget policy,
+ordered target lists, rate limits, breaker thresholds, integer price and budget policy,
 SQLite path, retention policy, and telemetry settings. Validate references,
 require explicit bounds and intentional exposure choices, and reject
 contradictory policies before binding. Startup validates the effective
@@ -254,16 +282,17 @@ configuration. A restart applies configuration changes in V1.
 
 ## CLI and TUI
 
-M0 implements `--help`, `--version`, and
-`check-config --config <path> [--output text|json]`. Exit 0 means success,
+M1 implements `--help`, `--version`,
+`check-config --config <path> [--output text|json]`, and
+`serve --config <path>` for foreground operation with bounded shutdown.
+Exit 0 means success,
 exit 1 means runtime or configuration failure, and exit 2 means invalid
 invocation. Success goes to stdout and failures to stderr. In JSON mode,
 success is one object with `status: "ok"` and the effective `listener`.
 Configuration failures report `status: "error"`, a stable `code`, and a
 sanitized `message`. Help, version, and invocation errors use plain text.
 
-Planned V1 commands are `serve` for foreground operation with graceful
-shutdown, `keys` for local credential management, `inspect` for bounded
+Planned V1 commands are `keys` for local credential management, `inspect` for bounded
 sanitized request queries, `replay` for offline decision verification, and
 `top` for an interactive Ratatui monitor. Issue a new key once to the local
 operator, and permit revocation and sanitized listing. Read-only monitoring
@@ -286,18 +315,18 @@ environment proxy settings or accept client-supplied outbound headers.
 
 | ID | Required invariant | Implementation | Test coverage and milestone |
 | --- | --- | --- | --- |
-| WB-INV-001 | No transparent fallback after committing downstream HTTP headers, including before the first token. | Pending | Pending. M1 tests the commit boundary and post-header failure, M2 tests routed fallback. |
+| WB-INV-001 | No transparent fallback after committing downstream HTTP headers, including before the first token. | M1 commitment implemented | Local socket tests cover pre-commit errors, post-header failures, and disconnect after reading headers only. Routed fallback coverage is pending M2. |
 | WB-INV-002 | Attribute every potentially billable attempt to its request and provider. | Pending | Pending. M3 tests per-attempt identity across retry and fallback. |
 | WB-INV-003 | Concurrent admission never reserves beyond the available configured budget. | Pending | Pending. M3 races independent connections against a shared budget. |
 | WB-INV-004 | Ledger settlement is idempotent. | Pending | Pending. M3 repeats settlement with identical and conflicting evidence. |
 | WB-INV-005 | Uncertain provider liabilities survive restart. | Pending | Pending. M3 reopens a ledger after simulated crashes around dispatch and settlement. |
-| WB-INV-006 | Operational logs, metrics, and persisted routing traces omit credentials and prompt content. | Pending | Pending. M4 asserts sentinel secrets are absent from captured and persisted output. M0 checks CLI diagnostic redaction only. |
+| WB-INV-006 | Operational logs, metrics, and persisted routing traces omit credentials and prompt content. | Partial | M1 tests CLI, captured process output, API errors, and credential isolation. Metrics and routing traces are pending M4. |
 | WB-INV-007 | Circuit breaker recovery probes remain bounded under concurrency. | Pending | Pending. M2 races callers at cooldown expiry and tests stale probe outcomes. |
-| WB-INV-008 | Cancellation has a defined upstream cancellation, cleanup, and usage reconciliation path. | Pending | Pending. M1 tests stream disconnect and shutdown, M3 tests resulting liability recovery. |
+| WB-INV-008 | Cancellation has a defined upstream cancellation, cleanup, and usage reconciliation path. | Partial | M1 tests socket teardown and permit recovery on pre- and post-commit disconnect, timeout, and bounded shutdown. Durable reconciliation is pending M3. |
 | WB-INV-009 | Identical recorded decision inputs, policy, logical clock inputs, and seed yield identical replay decisions. | Pending | Pending. M4 replays fixed and seeded traces and rejects incompatible schemas. |
-| WB-INV-010 | A client cannot choose arbitrary upstream URLs. | Pending | Pending. M1 tests destination changes and rejected client overrides, M5 reviews the full adapter matrix. |
+| WB-INV-010 | A client cannot choose arbitrary upstream URLs. | M1 loopback policy implemented | M1 tests endpoint overrides, rejected external destinations, redirects, and proxy bypass. Public HTTPS enforcement and the full adapter matrix are pending. |
 | WB-INV-011 | Operational monitoring cannot mutate gateway state. | Pending | Pending. M4 verifies read-only monitor operations and database access. |
-| WB-INV-012 | Queues, buffers, retries, request bodies, and relevant concurrency have explicit bounds. | Pending | Pending. M1–M4 test limits as introduced, M5 stress-tests the complete system. M0 tests the configuration file bound only. |
+| WB-INV-012 | Queues, buffers, retries, request bodies, and relevant concurrency have explicit bounds. | Partial | M1 tests ingress capacity, request and response bounds, SSE frame caps, deadlines, backpressure, and single attempts. Later subsystem bounds and full-system stress tests are pending. |
 
 ## Milestone acceptance
 

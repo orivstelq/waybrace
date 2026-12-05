@@ -1,3 +1,15 @@
 # Omit listener to use the default shown below.
 version = 1
 listener = "127.0.0.1:8080"
+
+[gateway.mock]
+endpoint = "http://127.0.0.1:18081/v1/chat/completions"
+credential_env = "WAYBRACE_MOCK_TOKEN"
+
+[gateway.models]
+demo = "mock-text"
+
+[gateway.keys.local]
+# Replace this placeholder using the offline provisioning procedure in README.md.
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+aliases = ["demo"]

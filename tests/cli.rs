@@ -29,9 +29,10 @@ fn help_lists_only_implemented_commands_and_is_uncolored() {
     assert!(output.stderr.is_empty());
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("check-config"));
+    assert!(help.contains("serve"));
     assert!(help.contains("--version"));
     assert!(!help.contains('\x1b'));
-    for command in ["serve", "keys", "top", "inspect", "replay"] {
+    for command in ["keys", "top", "inspect", "replay"] {
         assert!(!help.split_ascii_whitespace().any(|word| word == command));
     }
 
