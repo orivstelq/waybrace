@@ -40,10 +40,11 @@ Do not infer identity from forwarded headers. Keep metrics and administrative
 access local and separately authorized. Run with a dedicated OS identity and
 restrict access to configuration, environment secrets, database, and backups.
 
-### M1 and M2 development egress gate
+### Development egress gate
 
-Until M3 implements durable admission, the executable may dispatch only to
-explicitly configured local mocks. OpenAI uses `/v1/chat/completions`,
+The executable dispatches only to explicitly configured local mocks. M3
+requires durable admission for these mocks. Public dispatch also requires a
+validated public HTTPS connector and release security review. OpenAI uses `/v1/chat/completions`,
 Anthropic uses `/v1/messages`, and Ollama uses `/api/chat`. Each endpoint uses
 a literal loopback IP and an explicit HTTP port. Reject DNS names,
 non-loopback addresses, HTTPS, userinfo, URL suffixes, and the gateway's own
@@ -57,8 +58,8 @@ address, and a connector that dials only an approved address selected from the
 validated resolution. Preserve the configured host in the HTTP authority and
 TLS SNI and keep normal certificate validation. Repeat validation on new
 resolution and prevent reuse across incompatible destination policies. Keep
-redirects disabled and bypass ambient proxies. M2 exercises the literal-IP
-path. Public HTTPS connector enforcement remains pending.
+redirects disabled and bypass ambient proxies. Socket tests exercise the
+literal-IP path. Public HTTPS connector enforcement remains pending.
 
 ## Client API
 
@@ -87,7 +88,7 @@ path. Public HTTPS connector enforcement remains pending.
   400 for invalid input, 401 for absent or invalid credentials, 403 for
   prohibited aliases or budget admission denial, 404 for unknown aliases,
   413 for oversized requests, and 429 for key limits. Use 502 for unusable
-  provider responses, 503 for capacity or provider availability, and 504
+  provider responses, 503 for capacity, ledger failure, or provider availability, and 504
   for expired upstream deadlines. Use 500 for internal invariant failures.
   Use 408 when a request body takes its entire request budget to arrive.
   Emit bounded `Retry-After` only when a delay is known.
@@ -203,31 +204,59 @@ process-local and reset on restart. Model breaker transitions in replay.
 
 ## Durable budget accounting
 
-SQLite is authoritative. Use WAL with `synchronous=FULL`, foreign keys, bounded
-busy time, and migrations. Start an immediate writer transaction before reading
-balances for admission or settlement changes. Apply all configured scopes,
-such as key and instance, in the same transaction. Attribute each row to a
-request ID, immutable attempt
-ID, provider target, pricing revision, and admission window. Assign usage
-and outstanding liability to the original admission window even after rollover.
+SQLite is authoritative. One process owns each database by holding a
+kernel-backed exclusive lock on its canonical sibling lock file. Linux and
+macOS are supported. Use a trusted owner-only local directory and a stable
+database and lock path. Offline CLI commands acquire the same lock and reject
+concurrent access. Listing and summaries open the database read-only.
+On every connection verify WAL, FULL synchronization, foreign keys, and the
+configured busy timeout. Apply embedded versioned migrations and finish
+bounded startup recovery before binding.
 
-Compute integer microdollars using checked arithmetic and fixed rounding
-specified by the pricing revision. Reserve a configured estimate for every
-potentially billable attempt. Compare reservations and outstanding liabilities
-plus settled spend against the available admission budget atomically. Reject
-insufficient funds and numeric overflow before dispatch. The input estimate,
-bounded output allowance, and rate snapshot stay with the attempt. Reject
-billable routes lacking a usable estimate and pricing configuration.
+The admission transaction starts with `BEGIN IMMEDIATE`. It checks current
+spend and exposure across both the instance and key scope, updates their
+effective limits, and writes the attempt and reservation journal entry
+atomically. The immutable attribution consists of request ID, attempt
+ordinal and ID, key ID, target, provider, model, pricing snapshot and
+original admission day. SQL sums only checked integer columns. The Rust
+comparison uses widened checked monetary arithmetic. Overflow fails closed.
 
-Track reserved, potentially dispatched, and settled or uncertain states. Make
-settlement idempotent by unique attempt ID and compare-and-set transitions in
-the same transaction that updates the journal. Duplicate identical evidence
-is a no-op. Conflicting evidence requires reconciliation. Store reported,
-estimated, and unknown evidence distinctly. Charge authoritative reported
-usage even above the estimate and block further admission when the scope
-is exhausted. Missing or incomplete evidence retains the unresolved
-reservation until reliable provider evidence or an audited operator
-reconciliation resolves it. Record any adjustment with an explicit reason.
+Each UTC day starts a new settled-spend allowance. The durable latest
+admitted UTC day is a high-water mark for clock rollback. All open
+reservations and unresolved exposure, including earlier days, consume both
+scopes' available budget. An attempt uses the current configured limit at
+admission, retaining the values in its row. Reconciliation and settlement
+post to the original day, even after rollover.
+
+Each target-model rate card uses integer microdollars per million tokens and
+an explicit revision. Estimate from the exact serialized provider request
+byte count, the configured token multiplier and overhead, the maximum
+applicable input category rate, and the full output allowance. Round up
+once after aggregating category products. Free mocks require an explicit
+zero-cost exemption and follow the same admission and journal protocol.
+Missing or invalid pricing prevents serving. A rate change does not
+reprice old attempts.
+
+Before network I/O, separately commit an immediate transaction marking
+the reservation `dispatched`. Each actual retry or fallback needs its own
+reservation and marker. A failed or abandoned marker transaction prohibits
+dispatch. A successful marker without proof of non-dispatch retains exposure
+even if the send never started. No writer transaction spans I/O, stream
+delivery, or retry delays.
+
+Native counters pass to accounting before downstream normalization.
+OpenAI cache reads are included in its prompt total. Anthropic cumulative
+deltas replace earlier totals and uncached, read, and write input are separate
+categories. Ollama usage uses terminal native counts. Store provisional
+stream counters as partial evidence. Complete terminal evidence settles
+using the attempt snapshot, even above estimate. Missing, invalid, or
+incomplete evidence retains the reserve. A transaction compares and sets
+the state and appends the journal entry. Repeating identical finalization is
+a no-op. Conflicting evidence leaves the durable row intact. Offline
+reconciliation records a reviewed total charge and an allowlisted reason,
+and repeats of the same adjustment are idempotent. Publicly successful
+terminal delivery requires a durable settlement or a durable unresolved
+outcome.
 
 ## Cancellation and crash recovery
 
@@ -287,7 +316,7 @@ malformed TOML, invalid types, disallowed addresses, and oversized files.
 `check-config` performs static validation of the operator-supplied file.
 The M0 minimal document remains valid for this command.
 
-M2 serving requires named provider targets with ordered per-alias routes and
+Serving accepts named provider targets with ordered per-alias routes and
 input and output limits. A bounded key registry holds SHA-256 digests,
 allowed aliases, and per-key rate and concurrency limits. The schema includes
 target capacity and breaker windows, finite backoff and attempt counts, and
@@ -297,14 +326,16 @@ still normalize to a single OpenAI target with one dispatch per request.
 Reject configurations that mix the two formats. See [README.md](README.md)
 for bounds, defaults, and a reproducible local fixture.
 
-Later milestones extend the schema with validated public HTTPS origins,
-pricing, budget policy, SQLite path, retention, and telemetry settings.
-Validate references, limits, and exposure choices before binding. A restart
-applies configuration changes in V1.
+M3 serving additionally requires the ledger path, instance and default key
+limits, pricing coverage for all routed targets and models, and at least one
+active persistent key. Optional per-key budget overrides use stable IDs.
+M1/M2 static digests require explicit offline import. Static checking does
+not open or modify a database. A restart applies configuration changes.
+Public HTTPS, retention policy and telemetry settings remain future work.
 
 ## CLI and TUI
 
-M2 implements `--help`, `--version`,
+The executable implements `--help`, `--version`,
 `check-config --config <path> [--output text|json]`, and
 `serve --config <path>` for foreground operation with bounded shutdown.
 Exit 0 means success,
@@ -314,10 +345,11 @@ success is one object with `status: "ok"` and the effective `listener`.
 Configuration failures report `status: "error"`, a stable `code`, and a
 sanitized `message`. Help, version, and invocation errors use plain text.
 
-Planned V1 commands are `keys` for local credential management, `inspect` for bounded
-sanitized request queries, `replay` for offline decision verification, and
-`top` for an interactive Ratatui monitor. Issue a new key once to the local
-operator, and permit revocation and sanitized listing. Read-only monitoring
+Offline `keys --config PATH` supports `create`, `import`, `list`, and
+`revoke`. Create emits the key once. Offline `ledger --config PATH` provides
+`summary`, `unresolved`, and `reconcile`. Read commands never emit digests
+or keys. Planned commands include `inspect`, `replay`, and `top`.
+Read-only monitoring
 uses a dedicated read-only interface with bounded refresh and query sizes.
 Show known state and actual measurements. Mark unavailable values explicitly.
 Never call a mutation from the monitor.
@@ -338,17 +370,17 @@ environment proxy settings or accept client-supplied outbound headers.
 | ID | Required invariant | Implementation | Test coverage and milestone |
 | --- | --- | --- | --- |
 | WB-INV-001 | No transparent fallback after committing downstream HTTP headers, including before the first token. | M2 implemented | Socket tests count routed pre-commit fallback and zero dispatches after committed failure, including disconnect after headers only. |
-| WB-INV-002 | Attribute every potentially billable attempt to its request and provider. | Partial | M2 tests request-local attempt ordinals and target identity across retries and fallback. Durable attribution is pending M3. |
-| WB-INV-003 | Concurrent admission never reserves beyond the available configured budget. | Pending | Pending. M3 races independent connections against a shared budget. |
-| WB-INV-004 | Ledger settlement is idempotent. | Pending | Pending. M3 repeats settlement with identical and conflicting evidence. |
-| WB-INV-005 | Uncertain provider liabilities survive restart. | Pending | Pending. M3 reopens a ledger after simulated crashes around dispatch and settlement. |
-| WB-INV-006 | Operational logs, metrics, and persisted routing traces omit credentials and prompt content. | Partial | M2 tests sanitized API errors and separate credentials across local adapters. Metrics and persisted traces are pending M4. |
+| WB-INV-002 | Attribute every potentially billable attempt to its request and provider. | M3 implemented | Persisted rows link retry and fallback ordinals, stable request and key IDs, provider targets, models, and price snapshots. |
+| WB-INV-003 | Concurrent admission never reserves beyond the available configured budget. | M3 implemented | Independent SQLite writers and concurrent socket requests compete for atomic instance and key allowances. |
+| WB-INV-004 | Ledger settlement is idempotent. | M3 implemented | Tests repeat terminal settlement and reconciliation, preserve conflicting evidence and verify exact charge. |
+| WB-INV-005 | Uncertain provider liabilities survive restart. | M3 implemented | Local subprocess kills cover reservation, marker, network dispatch, committed streaming and completed settlement. Recovery preserves attribution and never resends. |
+| WB-INV-006 | Operational logs, metrics, and persisted routing traces omit credentials and prompt content. | Partial | M2 tests sanitized API errors and protocol credentials. M3 stores bounded metadata only. Metrics and persisted traces remain pending M4. |
 | WB-INV-007 | Circuit breaker recovery probes remain bounded under concurrency. | M2 implemented | Threaded and socket tests admit exactly one probe and show that stale outcomes cannot overwrite recovered state. |
-| WB-INV-008 | Cancellation has a defined upstream cancellation, cleanup, and usage reconciliation path. | Partial | M2 tests disconnect during backoff and streaming, request and target permit recovery, and shutdown. Durable reconciliation is pending M3. |
+| WB-INV-008 | Cancellation has a defined upstream cancellation, cleanup, and usage reconciliation path. | M3 implemented for local ledger | Socket teardown drops local upstream work. A committed marker retains exposure across cancellation and restart until settlement or offline reconciliation. Provider-side cancellation and exact billing remain unverified. |
 | WB-INV-009 | Identical recorded decision inputs, policy, logical clock inputs, and seed yield identical replay decisions. | Partial | Paused-clock tests verify pure deterministic routing decisions and deadlines. Recorded replay is pending M4. |
 | WB-INV-010 | A client cannot choose arbitrary upstream URLs. | M2 loopback policy implemented | Tests cover native paths, rejected external destinations and overrides, redirects, proxy bypass, and protocol-specific credentials. Public HTTPS enforcement is pending. |
 | WB-INV-011 | Operational monitoring cannot mutate gateway state. | Pending | Pending. M4 verifies read-only monitor operations and database access. |
-| WB-INV-012 | Queues, buffers, retries, request bodies, and relevant concurrency have explicit bounds. | Partial | M2 tests retry and deadline bounds, bucket and concurrency admission, breaker probes, and SSE and NDJSON framing. Later subsystem bounds and stress tests are pending. |
+| WB-INV-012 | Queues, buffers, retries, request bodies, and relevant concurrency have explicit bounds. | Partial | M2 tests transport and admission bounds. M3 bounds SQLx connections, queues, wait times, recovery batches and CLI result limits. Later subsystems and stress testing are pending. |
 
 ## Milestone acceptance
 

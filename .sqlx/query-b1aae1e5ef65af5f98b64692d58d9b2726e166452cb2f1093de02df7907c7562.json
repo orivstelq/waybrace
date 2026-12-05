@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE attempts SET state='dispatched',dispatched_at=?,evidence_kind='unknown' WHERE id=? AND state='reserved'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "b1aae1e5ef65af5f98b64692d58d9b2726e166452cb2f1093de02df7907c7562"
+}

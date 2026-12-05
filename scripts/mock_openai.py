@@ -85,6 +85,10 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(400, {"error": "invalid mock model"})
 
     def openai(self, streaming):
+        usage = {
+            "prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8,
+            "prompt_tokens_details": {"cached_tokens": 2},
+        }
         if streaming:
             events = (
                 {"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
@@ -93,9 +97,11 @@ class Handler(BaseHTTPRequestHandler):
                     ({}, "stop"),
                 ]
             )
-            self.frames("text/event-stream", [*(f"data: {json.dumps(e)}\n\n" for e in events), "data: [DONE]\n\n"])
+            self.frames("text/event-stream", [*(f"data: {json.dumps(e)}\n\n" for e in events),
+                         f"data: {json.dumps({'choices': [], 'usage': usage})}\n\n", "data: [DONE]\n\n"])
         else:
             self.reply(200, {
+                "usage": usage,
                 "choices": [{
                     "index": 0,
                     "message": {"role": "assistant", "content": "mock reply"},
@@ -105,7 +111,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def anthropic(self, streaming):
         text = {"type": "text", "text": "mock Anthropic reply"}
-        usage = {"input_tokens": 2, "cache_read_input_tokens": 3, "output_tokens": 7}
+        usage = {"input_tokens": 2, "cache_read_input_tokens": 3, "cache_creation_input_tokens": 0, "output_tokens": 7}
         if streaming:
             events = [
                 {"type": "message_start", "message": {

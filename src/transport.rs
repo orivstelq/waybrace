@@ -2,7 +2,6 @@ use std::{error::Error as _, io, time::Duration};
 
 use axum::body::Bytes;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use serde::Serialize;
 use tokio::time::{Instant, timeout_at};
 
 use crate::{
@@ -83,7 +82,7 @@ impl Transport {
     pub(crate) async fn post(
         &self,
         destination: &Destination,
-        payload: &impl Serialize,
+        payload: Vec<u8>,
         expected_type: &str,
         deadline: Instant,
     ) -> Result<BoundedResponse, Failure> {
@@ -97,7 +96,8 @@ impl Transport {
             .headers(destination.headers.clone())
             .header(header::ACCEPT, expected_type)
             .header(header::CONNECTION, "close")
-            .json(payload)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(payload)
             .build()
             .map_err(|_| F::Internal)?;
         let response = timeout_at(

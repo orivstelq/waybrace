@@ -1,7 +1,8 @@
 use crate::{
     breaker::Outcome,
     failure::{Failure, FailureKind as F},
-    provider::{Completion, StreamEvent, StreamReader, Usage},
+    ledger::Account,
+    provider::{Completion, StreamEvent, StreamReader, Usage, UsageEvidence},
     routing::Attempt,
 };
 use axum::{
@@ -88,13 +89,13 @@ pub(crate) fn prepare_stream(
 }
 
 impl Prepared {
-    pub(crate) fn respond(self, attempt: Attempt) -> Response {
+    pub(crate) fn respond(self, attempt: Attempt, account: Account) -> Response {
         match self {
             Self::Complete(bytes) => {
                 attempt.complete(Outcome::Succeeded);
                 ([(header::CONTENT_TYPE, "application/json")], bytes).into_response()
             }
-            Self::Streaming(prepared) => prepared.respond(attempt),
+            Self::Streaming(prepared) => prepared.respond(attempt, account),
         }
     }
 }
@@ -116,7 +117,7 @@ impl Selected {
 }
 
 impl PreparedStream {
-    fn respond(self, attempt: Attempt) -> Response {
+    fn respond(self, attempt: Attempt, account: Account) -> Response {
         let Self {
             reader,
             first,
@@ -138,14 +139,35 @@ impl PreparedStream {
             // malformed event already shares the upstream socket buffer.
             tokio::task::yield_now().await;
             while let Some(reader)=selected.reader.as_mut(){
-                let result=reader.next(deadline).await.and_then(|event|encode_event(event,&identity,false,&mut remaining));
-                match result{
-                    Ok((bytes,finished))=>{
-                        if finished { selected.finish(Outcome::Succeeded); }
-                        yield Ok(bytes);
-                    }
+                let event=match account.next(reader,deadline).await{
+                    Ok(event)=>event,
                     Err(error)=>{
                         selected.finish(Outcome::Failed(error));
+                        let error=if error.kind!=F::Ledger && account.finalize(UsageEvidence::Unknown,false,deadline).await.is_err(){
+                            F::Ledger.into()
+                        }else{error};
+                        yield Err(error);
+                        break;
+                    }
+                };
+                let terminal_usage=match &event{
+                    StreamEvent::Complete(_,usage)=>Some(*usage),
+                    _=>None,
+                };
+                if let Some(usage)=terminal_usage{
+                    selected.finish(Outcome::Succeeded);
+                    if let Err(error)=account.finalize(usage,true,deadline).await{
+                        yield Err(error);
+                        break;
+                    }
+                }
+                match encode_event(event,&identity,false,&mut remaining){
+                    Ok((bytes,_))=>yield Ok(bytes),
+                    Err(error)=>{
+                        selected.finish(Outcome::Failed(error));
+                        let error=if terminal_usage.is_none() && account.finalize(UsageEvidence::Unknown,false,deadline).await.is_err(){
+                            F::Ledger.into()
+                        }else{error};
                         yield Err(error);
                         break;
                     }
@@ -197,6 +219,7 @@ fn encode_event(
             (None, None, false)
         }
         StreamEvent::Complete(finish, usage) => (Some(finish), usage.downstream(), true),
+        StreamEvent::Observation(_) => return Err(F::Internal.into()),
     };
     append_chunk(
         &mut output,

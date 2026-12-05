@@ -92,10 +92,52 @@ fn finish(value: &str) -> Result<FinishReason, Failure> {
     }
 }
 
-fn reported_usage(value: Option<Value>) -> Option<Usage> {
-    let usage: Usage = serde_json::from_value(value?).ok()?;
-    (usage.prompt_tokens.checked_add(usage.completion_tokens) == Some(usage.total_tokens))
-        .then_some(usage)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct NativeUsage {
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+    prompt_tokens_details: Option<PromptDetails>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+struct PromptDetails {
+    cached_tokens: Option<u64>,
+}
+
+impl NativeUsage {
+    pub(crate) fn downstream(self) -> Option<Usage> {
+        let (prompt_tokens, completion_tokens, total_tokens) = (
+            self.prompt_tokens?,
+            self.completion_tokens?,
+            self.total_tokens?,
+        );
+        (prompt_tokens.checked_add(completion_tokens) == Some(total_tokens)).then_some(Usage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+        })
+    }
+
+    pub(crate) fn cached_tokens(self) -> Option<u64> {
+        self.prompt_tokens_details?.cached_tokens
+    }
+}
+
+fn native_usage(value: Option<Value>) -> Option<NativeUsage> {
+    let counts: NativeUsage = serde_json::from_value(value?).ok()?;
+    (counts != NativeUsage::default()).then_some(counts)
+}
+
+pub(crate) fn extract_usage(bytes: &[u8]) -> UsageEvidence {
+    #[derive(Deserialize)]
+    struct Envelope {
+        usage: Option<Value>,
+    }
+    serde_json::from_slice::<Envelope>(bytes)
+        .ok()
+        .and_then(|envelope| native_usage(envelope.usage))
+        .map_or(UsageEvidence::Unknown, UsageEvidence::OpenAi)
 }
 
 pub(crate) fn complete(bytes: &[u8]) -> Result<Completion, Failure> {
@@ -110,7 +152,7 @@ pub(crate) fn complete(bytes: &[u8]) -> Result<Completion, Failure> {
     Ok(Completion {
         text: choice.message.content.ok_or(F::Malformed)?,
         finish: finish(&choice.finish_reason)?,
-        usage: reported_usage(usage).map_or(UsageEvidence::Unknown, UsageEvidence::OpenAi),
+        usage: native_usage(usage).map_or(UsageEvidence::Unknown, UsageEvidence::OpenAi),
     })
 }
 
@@ -139,10 +181,14 @@ struct Delta {
 #[derive(Default)]
 pub(crate) struct Stream {
     finish: Option<FinishReason>,
-    usage: Option<Usage>,
+    usage: Option<NativeUsage>,
 }
 
 impl Stream {
+    pub(crate) fn evidence(&self) -> UsageEvidence {
+        self.usage
+            .map_or(UsageEvidence::Unknown, UsageEvidence::OpenAi)
+    }
     pub(crate) fn event(&mut self, data: &[u8]) -> Result<Option<StreamEvent>, Failure> {
         if data == b"[DONE]" {
             let finish = self.finish.ok_or(F::Malformed)?;
@@ -152,10 +198,13 @@ impl Stream {
             return Ok(Some(StreamEvent::Complete(finish, usage)));
         }
         let Chunk { choices, usage } = serde_json::from_slice(data).map_err(|_| F::Malformed)?;
-        if choices.is_empty() {
-            if self.finish.is_some() && self.usage.is_none() {
-                self.usage = reported_usage(usage);
+        if let Some(next) = native_usage(usage) {
+            if self.usage.is_some_and(|previous| previous != next) {
+                return Err(F::Malformed.into());
             }
+            self.usage = Some(next);
+        }
+        if choices.is_empty() {
             return Ok(None);
         }
         let [choice]: [DeltaChoice; 1] = choices.try_into().map_err(|_| F::Malformed)?;
@@ -166,9 +215,6 @@ impl Stream {
             return Err(F::Malformed.into());
         }
         self.finish = choice.finish_reason.as_deref().map(finish).transpose()?;
-        if self.finish.is_some() {
-            self.usage = reported_usage(usage);
-        }
         Ok(choice
             .delta
             .content
@@ -189,12 +235,17 @@ mod tests {
             json!({"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 4}),
             json!({"prompt_tokens": u64::MAX, "completion_tokens": 1, "total_tokens": 0}),
         ] {
-            assert!(reported_usage(Some(value)).is_none());
+            assert!(
+                native_usage(Some(value))
+                    .and_then(NativeUsage::downstream)
+                    .is_none()
+            );
         }
         assert!(
-            reported_usage(Some(
+            native_usage(Some(
                 json!({"prompt_tokens":1,"completion_tokens":2,"total_tokens":3})
             ))
+            .and_then(NativeUsage::downstream)
             .is_some()
         );
     }

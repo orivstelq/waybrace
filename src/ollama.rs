@@ -95,6 +95,24 @@ impl Reply {
     }
 }
 
+pub(crate) fn extract_usage(bytes: &[u8]) -> UsageEvidence {
+    #[derive(Deserialize)]
+    struct Envelope {
+        prompt_eval_count: Option<u64>,
+        eval_count: Option<u64>,
+    }
+    let Ok(value) = serde_json::from_slice::<Envelope>(bytes) else {
+        return UsageEvidence::Unknown;
+    };
+    if value.prompt_eval_count.is_none() && value.eval_count.is_none() {
+        return UsageEvidence::Unknown;
+    }
+    UsageEvidence::Ollama {
+        prompt: value.prompt_eval_count,
+        output: value.eval_count,
+    }
+}
+
 pub(crate) fn complete(bytes: &[u8]) -> Result<Completion, Failure> {
     let reply: Reply = serde_json::from_slice(bytes).map_err(|_| F::Malformed)?;
     let (text, finish, usage) = reply.normalize()?;
@@ -108,9 +126,18 @@ pub(crate) fn complete(bytes: &[u8]) -> Result<Completion, Failure> {
 pub(crate) fn stream_event(
     bytes: &[u8],
     pending: &mut Option<StreamEvent>,
+    evidence: &mut UsageEvidence,
 ) -> Result<Option<StreamEvent>, Failure> {
     let reply: Reply = serde_json::from_slice(bytes).map_err(|_| F::Malformed)?;
+    if reply.done == Some(true) {
+        *evidence = extract_usage(bytes);
+    }
     let (text, finish, usage) = reply.normalize()?;
+    let usage = if *evidence == UsageEvidence::Unknown {
+        UsageEvidence::Unknown
+    } else {
+        usage
+    };
     let terminal = finish.map(|finish| StreamEvent::Complete(finish, usage));
     if text.is_empty() {
         return Ok(terminal);

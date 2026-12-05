@@ -7,7 +7,7 @@ use crate::admission::Key;
 pub(crate) fn authenticate<'a>(
     headers: &HeaderMap,
     keys: &'a BTreeMap<String, Key>,
-) -> Option<&'a Key> {
+) -> Option<(&'a str, &'a Key)> {
     let mut headers = headers.get_all(AUTHORIZATION).iter();
     let (scheme, token) = headers.next()?.to_str().ok()?.split_once(' ')?;
     if headers.next().is_some()
@@ -19,9 +19,9 @@ pub(crate) fn authenticate<'a>(
 
     let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
     let mut matched = None;
-    for key in keys.values() {
+    for (id, key) in keys {
         if bool::from(key.config.digest.ct_eq(&digest)) {
-            matched = Some(key);
+            matched = Some((id.as_str(), key));
         }
     }
     matched

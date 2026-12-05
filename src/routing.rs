@@ -10,11 +10,13 @@ use crate::{
     config::{AliasConfig, GatewayConfig, Limits, RoutingPolicy, TargetConfig, TargetId, Timeouts},
     downstream::{self, Identity, Prepared},
     failure::{Failure, FailureKind as F},
-    provider::{ProviderKind, StreamReader},
+    ledger::{self, Account, Ledger, Reservation},
+    provider::{ProviderKind, StreamEvent, StreamReader, UsageEvidence},
     transport::{Destination, Transport, TransportError},
 };
 
 struct Target {
+    name: String,
     kind: ProviderKind,
     destination: Destination,
     attempts: u8,
@@ -25,6 +27,7 @@ struct Target {
 impl Target {
     fn new(config: &TargetConfig) -> Result<Self, TransportError> {
         Ok(Self {
+            name: config.name.clone(),
             kind: config.kind,
             destination: Destination::new(config)?,
             attempts: config.attempts,
@@ -34,7 +37,13 @@ impl Target {
     }
 }
 
+struct WireRequest {
+    payload: Vec<u8>,
+    streaming: bool,
+}
+
 pub(crate) struct Routing {
+    ledger: Arc<Ledger>,
     targets: Vec<Target>,
     transport: Transport,
     policy: RoutingPolicy,
@@ -104,7 +113,7 @@ fn decide(input: DecisionInput<'_>) -> Decision {
         let Outcome::Failed(error) = previous.outcome else {
             return Decision::Stop(F::Internal);
         };
-        if matches!(error.kind, F::Cancelled | F::Internal) {
+        if error.kind.stops_routing() {
             return Decision::Stop(error.kind);
         }
         let attempts_here = here.count();
@@ -172,14 +181,27 @@ pub(crate) struct Attempt {
 
 impl Attempt {
     fn record(&mut self, outcome: Outcome) {
+        let ended = Instant::now();
         if let Some(admission) = self.admission.take() {
-            let ended = Instant::now();
             self.breaker.apply(admission, outcome, ended);
+        }
+        if self
+            .history
+            .last()
+            .is_none_or(|record| record.id != self.id)
+        {
             self.history.push(Record {
                 id: self.id,
                 outcome,
                 ended,
             });
+        }
+    }
+
+    pub(crate) fn provider_succeeded(&mut self) {
+        if let Some(admission) = self.admission.take() {
+            self.breaker
+                .apply(admission, Outcome::Succeeded, Instant::now());
         }
     }
 
@@ -203,13 +225,14 @@ impl Drop for Attempt {
 }
 
 impl Routing {
-    pub(crate) fn new(config: &GatewayConfig) -> Result<Self, TransportError> {
+    pub(crate) fn new(config: &GatewayConfig, ledger: Arc<Ledger>) -> Result<Self, TransportError> {
         let targets = config
             .targets
             .iter()
             .map(Target::new)
             .collect::<Result<_, _>>()?;
         Ok(Self {
+            ledger,
             targets,
             transport: Transport::new(config.limits, config.timeouts)?,
             policy: config.routing,
@@ -233,6 +256,7 @@ impl Routing {
         alias: &AliasConfig,
         request: &ChatRequest,
         max_tokens: u32,
+        key_id: &str,
         context: &downstream::RequestContext,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<axum::response::Response, F> {
@@ -304,28 +328,111 @@ impl Routing {
                 let attempt_deadline = context.deadline.min(now + self.timeouts.attempt);
                 // Each iteration owns every upstream resource until it either
                 // fails and tears down or transfers ownership to the HTTP body.
-                let attempt = Attempt {
+                let mut attempt = Attempt {
                     id,
                     breaker: target.breaker.clone(),
                     admission: Some(admission),
                     _permit: permit,
                     history,
                 };
-                let result = self
-                    .prepare(
+                let payload = target
+                    .kind
+                    .encode(request, &route.model, max_tokens)
+                    .map_err(|error| error.kind)?;
+                let rate = self
+                    .ledger
+                    .config
+                    .card(&target.name, &route.model)
+                    .ok_or(F::Ledger)?;
+                let (input_estimate, exposure) =
+                    rate.estimate(payload.len(), max_tokens).ok_or(F::Ledger)?;
+                let reservation = Reservation {
+                    request_id: &context.request_id,
+                    ordinal: id.ordinal,
+                    key: key_id,
+                    target: &target.name,
+                    provider: target.kind.code(),
+                    model: &route.model,
+                    rates: &rate,
+                    input_estimate,
+                    output_allowance: max_tokens,
+                    exposure,
+                };
+                let durable_id = self
+                    .ledger
+                    .bounded(
+                        attempt_deadline,
+                        self.ledger.reserve(reservation, ledger::unix_time()),
+                    )
+                    .await
+                    .map_err(|error| match error {
+                        ledger::Error::BudgetExceeded => F::Budget,
+                        _ => F::Ledger,
+                    })?;
+                #[cfg(test)]
+                ledger::tests::crash_barrier("reserved");
+                if *shutdown.borrow() || Instant::now() >= attempt_deadline {
+                    let _ = self
+                        .ledger
+                        .bounded(
+                            context.deadline,
+                            self.ledger.release_unused(&durable_id, ledger::unix_time()),
+                        )
+                        .await;
+                    return Err(if *shutdown.borrow() {
+                        F::Cancelled
+                    } else {
+                        F::Timeout
+                    });
+                }
+                self.ledger
+                    .bounded(
+                        attempt_deadline,
+                        self.ledger.dispatch(&durable_id, ledger::unix_time()),
+                    )
+                    .await
+                    .map_err(|_| F::Ledger)?;
+                #[cfg(test)]
+                ledger::tests::crash_barrier("marked");
+                let account = Account {
+                    ledger: self.ledger.clone(),
+                    id: durable_id,
+                };
+                let result = if *shutdown.borrow() {
+                    Err(F::Cancelled.into())
+                } else {
+                    self.prepare(
                         target,
-                        request,
-                        &route.model,
-                        max_tokens,
+                        WireRequest {
+                            payload,
+                            streaming: request.stream,
+                        },
                         &identity,
                         attempt_deadline,
+                        &account,
+                        &mut attempt,
                     )
-                    .await;
+                    .await
+                };
                 match result {
-                    Ok(prepared) => return Ok(prepared.respond(attempt)),
+                    Ok(prepared) => return Ok(prepared.respond(attempt, account)),
                     Err(error) => {
+                        let finalization = if error.kind == F::Ledger || attempt.admission.is_none()
+                        {
+                            Ok(())
+                        } else {
+                            account
+                                .finalize(UsageEvidence::Unknown, false, context.deadline)
+                                .await
+                        };
                         history = attempt.finish(Outcome::Failed(error));
-                        if error.kind == F::Internal || error.kind == F::Cancelled {
+                        if Instant::now() >= context.deadline {
+                            return Err(F::Timeout);
+                        }
+                        if finalization.is_err() {
+                            return Err(F::Ledger);
+                        }
+                        if error.kind.stops_routing() {
                             return Err(error.kind);
                         }
                     }
@@ -341,33 +448,43 @@ impl Routing {
     async fn prepare(
         &self,
         target: &Target,
-        request: &ChatRequest,
-        model: &str,
-        cap: u32,
+        wire: WireRequest,
         identity: &Identity,
         deadline: Instant,
+        account: &Account,
+        attempt: &mut Attempt,
     ) -> Result<Prepared, Failure> {
         let response = target
             .kind
             .dispatch(
                 &self.transport,
                 &target.destination,
-                request,
-                model,
-                cap,
+                wire.payload,
+                wire.streaming,
                 deadline,
             )
             .await?;
-        if request.stream {
+        if wire.streaming {
             let mut reader = StreamReader::new(target.kind, response, self.limits.frame_bytes);
-            let first = reader
-                .next(deadline.min(Instant::now() + self.timeouts.first_event))
-                .await?;
+            let first_deadline = deadline.min(Instant::now() + self.timeouts.first_event);
+            let first = account.next(&mut reader, first_deadline).await?;
+            if let StreamEvent::Complete(_, usage) = &first {
+                attempt.provider_succeeded();
+                account.finalize(*usage, true, first_deadline).await?;
+            }
+            if Instant::now() >= deadline {
+                return Err(F::Timeout.into());
+            }
             downstream::prepare_stream(reader, first, identity, self.limits.response_bytes)
         } else {
-            let normalized = target.kind.complete(&response.collect().await?)?;
+            let bytes = response.collect().await?;
+            let evidence = target.kind.extract_usage(&bytes);
+            account.observe(evidence, deadline).await?;
+            let completion = target.kind.complete(&bytes)?;
+            attempt.provider_succeeded();
+            account.finalize(evidence, true, deadline).await?;
             let prepared =
-                downstream::prepare_completion(normalized, identity, self.limits.response_bytes)?;
+                downstream::prepare_completion(completion, identity, self.limits.response_bytes)?;
             if Instant::now() >= deadline {
                 return Err(F::Timeout.into());
             }

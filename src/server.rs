@@ -25,7 +25,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Semaphore, watch},
     task::JoinSet,
-    time::{Instant, sleep_until, timeout, timeout_at},
+    time::{Instant, sleep_until, timeout_at},
 };
 use tower::ServiceExt;
 
@@ -34,9 +34,10 @@ use crate::{
     api_error::ApiError,
     auth::authenticate,
     chat::ChatRequest,
-    config::{AliasConfig, GatewayConfig, Timeouts, ValidatedConfig},
+    config::{AliasConfig, GatewayConfig, ValidatedConfig},
     downstream::{RequestContext, StreamDeadline},
     failure::FailureKind,
+    ledger::{self, Ledger},
     routing::Routing,
     transport::{TransportError, has_media_type},
 };
@@ -47,6 +48,8 @@ pub(crate) enum ServeError {
     MissingGateway,
     #[error("{0}")]
     Transport(#[from] TransportError),
+    #[error("{0}")]
+    Ledger(#[from] ledger::Error),
     #[error("Cannot initialize request identifiers.")]
     Random,
     #[error("Cannot bind gateway listener ({0}).")]
@@ -77,16 +80,21 @@ struct RequestScope {
 }
 
 impl Gateway {
-    fn new(config: GatewayConfig) -> Result<Self, ServeError> {
-        let routing = Routing::new(&config)?;
+    async fn new(config: GatewayConfig, ledger: Arc<Ledger>) -> Result<Self, ServeError> {
+        let keys = ledger
+            .bounded(
+                Instant::now() + ledger.config.operation_timeout(),
+                ledger.active_keys(&config),
+            )
+            .await?;
+        let routing = Routing::new(&config, ledger)?;
         let now = Instant::now();
         let mut id_seed = [0; 16];
         getrandom::fill(&mut id_seed).map_err(|_| ServeError::Random)?;
         Ok(Self {
             routing,
             models: config.models,
-            keys: config
-                .keys
+            keys: keys
                 .into_iter()
                 .map(|(id, key)| (id, Key::new(key, now)))
                 .collect(),
@@ -97,7 +105,7 @@ impl Gateway {
         })
     }
 
-    fn authenticate<'a>(&'a self, request: &Request) -> Result<&'a Key, ApiError> {
+    fn authenticate<'a>(&'a self, request: &Request) -> Result<(&'a str, &'a Key), ApiError> {
         authenticate(request.headers(), &self.keys).ok_or(ApiError::Unauthorized)
     }
 
@@ -127,7 +135,7 @@ async fn models(
     Extension(scope): Extension<RequestScope>,
     request: Request,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let key = gateway.authenticate(&request)?;
+    let (_, key) = gateway.authenticate(&request)?;
     gateway.admit(key, &scope)?;
     let models: Vec<_> = key.config.aliases.iter().map(|alias| json!({
         "id": alias, "object": "model", "created": gateway.model_created, "owned_by": "waybrace"
@@ -140,7 +148,7 @@ async fn chat(
     Extension(scope): Extension<RequestScope>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    let key = gateway.authenticate(&request)?;
+    let (key_id, key) = gateway.authenticate(&request)?;
     if !has_media_type(request.headers(), "application/json") {
         return Err(ApiError::InvalidRequest);
     }
@@ -186,6 +194,7 @@ async fn chat(
             alias,
             &request,
             max_tokens,
+            key_id,
             &scope.context,
             scope.shutdown.clone(),
         )
@@ -295,17 +304,30 @@ async fn shutdown_signal() -> Result<(), ServeError> {
 
 pub(crate) async fn serve(config: ValidatedConfig) -> Result<(), ServeError> {
     let config_gateway = config.gateway.ok_or(ServeError::MissingGateway)?;
-    let gateway = Arc::new(Gateway::new(config_gateway)?);
-    let listener = TcpListener::bind(config.listener)
-        .await
-        .map_err(|error| ServeError::Bind(error.kind()))?;
-    serve_bound(listener, config.listener, gateway).await
+    let ledger = Arc::new(Ledger::open(config.ledger.ok_or(ledger::Error::MissingConfig)?).await?);
+    let mut close_deadline = None;
+    let result = async {
+        let gateway = Arc::new(Gateway::new(config_gateway, ledger.clone()).await?);
+        let listener = TcpListener::bind(config.listener)
+            .await
+            .map_err(|error| ServeError::Bind(error.kind()))?;
+        serve_bound(listener, config.listener, gateway, &mut close_deadline).await
+    }
+    .await;
+    if let Ok(ledger) = Arc::try_unwrap(ledger) {
+        match close_deadline {
+            Some(deadline) => ledger.close_by(deadline).await,
+            None => ledger.close().await,
+        }
+    }
+    result
 }
 
 async fn serve_bound(
     listener: TcpListener,
     address: SocketAddr,
     gateway: Arc<Gateway>,
+    close_deadline: &mut Option<Instant>,
 ) -> Result<(), ServeError> {
     let timeouts = gateway.routing.timeouts;
     let ingress = gateway.routing.limits.ingress;
@@ -348,12 +370,14 @@ async fn serve_bound(
     };
     drop(listener);
     shutdown_tx.send_replace(true);
-    drain(tasks, timeouts).await;
+    let deadline = Instant::now() + timeouts.shutdown;
+    *close_deadline = Some(deadline);
+    drain(tasks, deadline).await;
     result
 }
 
-async fn drain(mut tasks: JoinSet<()>, timeouts: Timeouts) {
-    if timeout(timeouts.shutdown, async {
+async fn drain(mut tasks: JoinSet<()>, deadline: Instant) {
+    if timeout_at(deadline, async {
         while tasks.join_next().await.is_some() {}
     })
     .await

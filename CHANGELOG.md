@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Added SQLite-backed per-instance and per-key budget admission, per-attempt
+  reservations, durable dispatch markers, settlement, and restart recovery.
+- Added persistent gateway key issuance, digest import, listing and revocation,
+  plus offline ledger summaries and audited liability reconciliation.
+- Preserved native provider usage evidence, including cache categories, and
+  required a durable financial outcome before normal stream termination.
+
 - Added local Anthropic Messages and Ollama Chat adapters with normalized
   text, streamed terminal states, and provider-specific usage evidence.
 - Added deterministic ordered fallback, bounded retries, per-key admission

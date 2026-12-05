@@ -151,3 +151,52 @@ mutex for each token bucket and breaker state. Committing a successful
 terminal sequence or taking the attempt guard's drop path applies a single
 outcome for its breaker generation. No task or permit is retained while
 waiting to retry. M2 uses the existing dependencies and lockfile.
+
+## M3 durable dispatch and recovery
+
+A SQLite immediate writer transaction checks the instance and key scopes
+and records a reservation. A second transaction commits the dispatch
+marker. The network send begins only after the marker commit returns.
+Sending before recording intent could lose attribution. Combining intent and
+reservation would classify every acquired reservation as potentially sent,
+including cancellations where dispatch never began. The two commits add
+write latency and retain exposure after an ambiguous marker commit.
+
+Use one OS advisory lock per canonical database path and take it before
+applying migrations or recovering reservations. SQLite's writer lock
+coordinates transactions. The process lock additionally prevents startup
+from recovering a live process's attempts. It needs a trusted, stable path
+on a local filesystem. Read-only operator commands use the same lock and
+open SQLite read-only. There is no distributed ownership or live administration.
+
+## M3 accounting and native evidence
+
+Use fixed UTC days and keep preexisting unresolved exposure across
+rollover. The durable admission-day high-water mark handles clock rollback.
+Count the attempt once when checking both scopes in the same transaction.
+Persist prices with the attempt so a configuration change cannot reprice it.
+Price the actual serialized request length and output allowance without
+introducing a tokenizer. The estimate is reproducible but may diverge from
+provider counts.
+
+Provider parsers retain typed evidence before API encoding. Incomplete
+stream counters survive a later protocol failure. Only validated terminal
+evidence can settle automatically. A failed ledger write aborts committed
+delivery and leaves the previous durable state. Keeping the dispatch record
+as a conservative fallback avoids an asynchronous cleanup queue and means
+reconciliation may require operator action.
+
+## M3 SQLx and local keys
+
+SQLx 0.9.1 supplies SQLite access, transaction ownership, migrations and
+checked queries at the admission and dispatch boundaries. The SQLite
+driver uses the bundled engine and verified connection PRAGMAs. CI
+regenerates query metadata from a disposable database and builds offline.
+Only a reviewed version-specific Zlib exception for SQLx's indirect
+`foldhash` dependency is added to the license policy.
+
+Persist SHA-256 digests of high-entropy generated credentials with stable
+IDs and allowed aliases. Requiring an explicit digest import makes M2
+migration auditable. Revocation preserves historical attribution and
+persists through later imports. Generated plaintext goes only to issuance
+stdout, which the operator must protect.

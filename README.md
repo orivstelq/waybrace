@@ -7,11 +7,11 @@ failover, durable budget accounting, and deterministic reliability testing.
 
 ## Status
 
-M2 serves authenticated OpenAI-compatible text chat and model discovery
-with ordered routing across local OpenAI, Anthropic, and Ollama protocol
-mocks. External provider dispatch stays disabled until durable admission
-accounting and destination enforcement are implemented. The V1
-architecture and milestone coverage are in [SPEC.md](SPEC.md).
+M3 serves authenticated text chat and model discovery through local OpenAI,
+Anthropic, and Ollama protocol mocks. SQLite records admission, provider
+attempts, native usage evidence, and unresolved exposure. Public provider
+dispatch remains disabled pending connection-time destination enforcement
+and a release security review. [V1 specification](SPEC.md)
 
 ## Install from source
 
@@ -62,7 +62,8 @@ Consumers should match fields by name. Configuration error codes are
 `config_invalid_listener`. Gateway errors include `config_invalid_mock_endpoint`,
 `config_invalid_credential_reference`, `config_invalid_models`,
 `config_invalid_keys`, `config_invalid_limits`, and
-`config_invalid_timeouts`, `config_invalid_targets`, and `config_invalid_routing`.
+`config_invalid_timeouts`, `config_invalid_targets`, `config_invalid_routing`,
+and `config_invalid_ledger`. Static validation performs no ledger writes.
 Help, version, and argument errors use plain text.
 Output is uncolored in both modes.
 
@@ -74,29 +75,22 @@ Output is uncolored in both modes.
 
 ## Local multi-provider quickstart
 
-From the repository root, provision fresh, separate developer and mock
-credentials. The gateway TOML stores the developer key's SHA-256 digest. The
-private header file supplies the plaintext directly to curl.
+From the repository root, create a private workspace and provision separate
+mock credentials. The key command emits a fresh gateway credential once.
+Redirect it into a private curl header file and keep it out of shell history.
 
 ```sh
-workdir=$(mktemp -d)
 umask 077
+workdir=$(mktemp -d)
+cp waybrace.example.toml "$workdir/gateway.toml"
 export WAYBRACE_MOCK_TOKEN="$(python3 -c 'import secrets; print("wb_mock_" + secrets.token_hex(32))')"
 export WAYBRACE_ANTHROPIC_MOCK_TOKEN="$(python3 -c 'import secrets; print("wb_anthropic_" + secrets.token_hex(32))')"
-python3 - "$workdir" <<'PY'
-import hashlib
-from pathlib import Path
-import secrets
-import sys
-
-directory = Path(sys.argv[1])
-token = "wb_dev_" + secrets.token_hex(32)
-digest = hashlib.sha256(token.encode()).hexdigest()
-template = Path("waybrace.example.toml").read_text()
-(directory / "gateway.toml").write_text(template.replace("0" * 64, digest))
-(directory / "gateway.header").write_text(f"Authorization: Bearer {token}\n")
-PY
 waybrace check-config --config "$workdir/gateway.toml"
+waybrace keys --config "$workdir/gateway.toml" create --id local \
+  --alias demo --alias anthropic-demo --alias ollama-demo --alias fallback-demo \
+  > "$workdir/key"
+{ printf 'Authorization: Bearer '; cat "$workdir/key"; } > "$workdir/gateway.header"
+rm "$workdir/key"
 python3 scripts/mock_openai.py &
 mock_pid=$!
 waybrace serve --config "$workdir/gateway.toml" &
@@ -125,8 +119,9 @@ wait "$gateway_pid"
 kill -TERM "$mock_pid"
 wait "$mock_pid" || true
 unset WAYBRACE_MOCK_TOKEN WAYBRACE_ANTHROPIC_MOCK_TOKEN
-rm "$workdir/gateway.header" "$workdir/gateway.toml"
-rmdir "$workdir"
+rm "$workdir/gateway.header"
+waybrace ledger --config "$workdir/gateway.toml" summary --output json
+waybrace ledger --config "$workdir/gateway.toml" unresolved --output json
 ```
 
 The first request returns `401`. The model list contains the key's allowed
@@ -177,7 +172,7 @@ formats is a configuration error.
 | Target `breaker` | `window` defaults to 10 and accepts 1–128. `threshold` defaults to 5 and must be within the window. `cooldown_ms` defaults to 5,000 and accepts 1–120,000. |
 | `gateway.models.ALIAS` | 1–64 aliases. Set `routes` to 1–16 ordered `{target, model}` entries with distinct targets. Optional `max_input_bytes`, `max_messages`, and `max_output_tokens` default to gateway caps and can lower them. |
 | `gateway.routing` | `max_attempts` defaults to 4 and accepts 1–16. `initial_delay_ms` and `max_delay_ms` default to 50 and 1,000. Require 0 < initial ≤ max ≤ 30,000 and max below the request timeout. |
-| `gateway.keys.ID` | 1–64 keys with distinct SHA-256 digests and allowed aliases. `rate_per_second` and `burst` default to 1,000 and accept 1–10,000. Per-key `concurrency` defaults to and cannot exceed the global cap. |
+| `gateway.keys.ID` | Optional static import definitions for up to 64 keys with distinct SHA-256 digests and allowed aliases. `rate_per_second` and `burst` default to 1,000 and accept 1–10,000. Per-key `concurrency` defaults to and cannot exceed the global cap. |
 
 Key IDs, target names, and aliases allow 64 ASCII letters, digits, or
 `_.:-`. Routed upstream model identifiers also allow `/` and up to 128
@@ -264,10 +259,87 @@ terminal response closes it and clears history. Failure or inconclusive
 teardown restarts cooldown. A result from an earlier generation has no
 effect. Counting starts fresh on process restart.
 
-M2 operates on HTTP/1 loopback. Public HTTPS validation, durable attempt
-settlement, and reconciliation remain pending. Closing an upstream response
-cannot prove that the upstream stopped computing. Other planned subsystems
-remain in [SPEC.md](SPEC.md).
+## Ledger and credentials
+
+To migrate an M1 or M2 configuration, add a `[ledger]` section and price
+every routed target/model or declare its target explicitly free. Preserve
+any existing `[gateway.keys.<id>]` sections and run `waybrace keys --config
+PATH import` while stopped. Import is repeatable and preserves revocation.
+Serving uses persistent keys exclusively. `keys list` emits metadata, and
+`keys revoke --id ID` disables an identity without losing its spend.
+Use a new key ID when replacing a revoked key.
+
+`ledger.path` is relative to the configuration file unless absolute.
+Place the database in a trusted local directory with mode 0700. Waybrace
+creates owner-only files and verifies WAL, FULL synchronization, foreign
+keys, and the busy timeout on each connection. It migrates and recovers
+before binding. Linux and macOS use an exclusive OS lock on the adjacent
+`.waybrace-lock` file. Stop the gateway before any `keys` or `ledger` command.
+Keep the lock file in place while the gateway runs. The storage is plaintext.
+The operator controls filesystem access and backups. Use coordinated SQLite
+backups and keep the database, sidecars, keys and local config out of Git.
+
+Set `instance_limit_micro` and `key_limit_micro` in integer microdollars
+(one million per USD). Override individual keys in `key_limits`. Limits are
+inclusive. Each successful admission uses a fixed UTC day. The day never
+moves backward below the last committed admission window. Settlement uses
+the original day. Pending reservations and unresolved exposure from any
+day reduce the available budget until resolved. Model discovery has no
+upstream attempt and consumes no financial budget.
+
+A configured rate in `[ledger.pricing.<target>.<model>]` is microdollars
+per million tokens. A revision, input/output rates, estimated input tokens
+per serialized byte (1–16), and overhead tokens (0–131072) are required.
+OpenAI supports a distinct cache-read rate. With distinct Anthropic cache
+rates, configure both read and write rates and supply both counters. Ollama
+has no separate cache categories. To price a free mock explicitly, put
+its target name in `zero_cost_targets`. It still gets a durable attempt.
+Charge is the sum of integer category products rounded up once to the
+next microdollar. Estimates price the full output allowance and use the
+highest configured input category. These estimates govern admission.
+Actual provider spend can exceed the estimate, and unresolved exposure
+represents uncertainty until evidence or an adjustment is recorded.
+
+Before any upstream I/O, Waybrace commits a reservation and separately
+commits a dispatch marker. On restart, it releases unmarked reservations
+and retains marked attempts as uncertain without reissuing them. Complete
+usage and settlement must be durable before a normal stream finish and
+`[DONE]`. Missing or partial evidence retains the reservation. A client
+disconnect drops upstream work locally. A cancelled database operation can
+leave its last committed state in place until startup recovery.
+Chat returns HTTP 403 `budget_exceeded` for insufficient budget and HTTP 503
+`ledger_unavailable` if accounting cannot proceed before commitment.
+A ledger failure after commitment aborts the stream.
+
+`connections` defaults to 4 (1–16), `busy_ms` to 250, `acquire_ms` to 500,
+and `operation_ms` to 1500 (at most 5000). Busy/acquire timeouts cannot
+exceed the operation timeout. Each request deadline can shorten its SQLx
+operation deadline. Recovery batches 100 rows and has a 30-second startup
+deadline. Connection draining and the pool close share the configured
+shutdown deadline. There is no background settlement queue or automatic retention.
+Long-lived operators must manage database growth. Runtime scope aggregate
+queries may hit their operation deadlines as accounting history grows.
+
+After shutdown, inspect and reconcile an attempt after reviewing external
+evidence. The total charge can exceed the reservation. Repeat the same
+amount and reason to verify idempotency.
+
+```sh
+waybrace keys --config "$workdir/gateway.toml" list --output json
+waybrace ledger --config "$workdir/gateway.toml" summary --key local --output json
+waybrace ledger --config "$workdir/gateway.toml" unresolved --limit 20 --output json
+# Substitute an actual unresolved attempt ID from the preceding output.
+waybrace ledger --config "$workdir/gateway.toml" reconcile \
+  --attempt ATTEMPT_ID --charge-micro 0 --reason operator-waiver
+waybrace keys --config "$workdir/gateway.toml" revoke --id local
+```
+
+Supported reconciliation reasons are `provider-confirmed`,
+`invoice-reviewed`, and `operator-waiver`. Conflicting repeated adjustments
+are rejected. Lists accept an exclusive `--after` cursor and a limit up
+to 200. No unresolved attempts are deleted automatically. Public HTTPS,
+persisted routing traces and telemetry remain staged in the specification.
+[V1 specification](SPEC.md)
 
 ## Development checks
 
@@ -278,9 +350,10 @@ cargo test --locked
 cargo build --locked --release
 cargo audit
 cargo deny check
+sh scripts/check_sqlx.sh
 ```
 
-The last two commands require `cargo-audit` and `cargo-deny`. CI installs
+The security checks require `cargo-audit` and `cargo-deny`. CI installs
 versions 0.23.0 and 0.22.3 respectively with `cargo install --locked`.
 Tests use local files and loopback mock sockets without commercial provider
 credentials or external network access.

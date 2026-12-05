@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE ledger_clock SET newest_day=max(newest_day,?) WHERE singleton=1 RETURNING newest_day AS \"newest_day!: i64\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "newest_day!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "ledger_clock",
+            "name": "newest_day"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "1fb52313ac58e058fa5cb46661ad9bbedb17ecbf2d78b92fb1b373d717f3e64e"
+}

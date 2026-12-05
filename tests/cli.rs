@@ -30,9 +30,11 @@ fn help_lists_only_implemented_commands_and_is_uncolored() {
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("check-config"));
     assert!(help.contains("serve"));
+    assert!(help.contains("ledger"));
+    assert!(help.contains("keys"));
     assert!(help.contains("--version"));
     assert!(!help.contains('\x1b'));
-    for command in ["keys", "top", "inspect", "replay"] {
+    for command in ["top", "inspect", "replay"] {
         assert!(!help.split_ascii_whitespace().any(|word| word == command));
     }
 
@@ -213,4 +215,23 @@ fn configuration_size_limit_is_enforced_at_the_boundary() {
     assert!(output.stdout.is_empty());
     let report: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(report["code"], "config_too_large");
+}
+
+#[test]
+fn config_check_does_not_initialize_or_open_the_ledger() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("gateway.toml");
+    std::fs::write(&path, include_str!("../waybrace.example.toml")).unwrap();
+    assert!(check_config(&path, "json").status.success());
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    let invalid = include_str!("../waybrace.example.toml").replace(
+        "[ledger.pricing.openai.mock-text]",
+        "[ledger.pricing.openai.sensitive-sentinel]",
+    );
+    std::fs::write(&path, invalid).unwrap();
+    let output = check_config(&path, "json");
+    assert_eq!(output.status.code(), Some(1));
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("config_invalid_ledger"));
+    assert!(!error.contains("sensitive-sentinel"));
 }

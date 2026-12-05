@@ -40,7 +40,43 @@ routes = [
     { target = "anthropic", model = "mock-claude" },
 ]
 
-[gateway.keys.local]
-# Replace the placeholder through the offline provisioning procedure in README.md.
-sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
-aliases = ["demo", "anthropic-demo", "ollama-demo", "fallback-demo"]
+# Use a private directory for this file and its relative database path.
+[ledger]
+path = "waybrace.sqlite3"
+instance_limit_micro = 100000
+key_limit_micro = 50000
+
+# These rates apply only to the included loopback fixture.
+[ledger.pricing.openai.mock-text]
+revision = "synthetic-v1"
+input_per_million = 1000000
+output_per_million = 2000000
+cache_read_per_million = 500000
+input_tokens_per_byte = 1
+input_overhead_tokens = 32
+
+[ledger.pricing.openai.mock-unavailable]
+revision = "synthetic-v1"
+input_per_million = 1000000
+output_per_million = 2000000
+input_tokens_per_byte = 1
+input_overhead_tokens = 32
+
+[ledger.pricing.anthropic.mock-claude]
+revision = "synthetic-v1"
+input_per_million = 1000000
+output_per_million = 2000000
+cache_read_per_million = 500000
+cache_write_per_million = 1500000
+input_tokens_per_byte = 1
+input_overhead_tokens = 32
+
+[ledger.pricing.ollama.mock-ollama]
+revision = "synthetic-v1"
+input_per_million = 1000000
+output_per_million = 2000000
+input_tokens_per_byte = 1
+input_overhead_tokens = 32
+
+
+# Existing M1/M2 installations may retain [gateway.keys.<id>] and run keys import once.

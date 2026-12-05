@@ -35,6 +35,10 @@ pub(crate) enum ApiError {
     RateLimited(u64),
     #[error("An internal gateway error occurred.")]
     Internal,
+    #[error("Budget exceeded.")]
+    BudgetExceeded,
+    #[error("The accounting ledger is unavailable.")]
+    LedgerUnavailable,
 }
 
 impl IntoResponse for ApiError {
@@ -56,6 +60,8 @@ impl IntoResponse for ApiError {
             Self::KeyCapacity => (S::TOO_MANY_REQUESTS, "key_capacity_exhausted"),
             Self::RateLimited(_) => (S::TOO_MANY_REQUESTS, "rate_limit_exhausted"),
             Self::Internal => (S::INTERNAL_SERVER_ERROR, "internal_error"),
+            Self::BudgetExceeded => (S::FORBIDDEN, "budget_exceeded"),
+            Self::LedgerUnavailable => (S::SERVICE_UNAVAILABLE, "ledger_unavailable"),
         };
         let error_type = if status.is_client_error() {
             "invalid_request_error"

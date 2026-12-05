@@ -17,6 +17,8 @@ pub(crate) enum FailureKind {
     Open,
     Cancelled,
     Internal,
+    Budget,
+    Ledger,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -40,6 +42,13 @@ impl FailureKind {
         matches!(self, Self::Transport | Self::Throttled | Self::Server)
     }
 
+    pub(crate) fn stops_routing(self) -> bool {
+        matches!(
+            self,
+            Self::Cancelled | Self::Internal | Self::Ledger | Self::Budget
+        )
+    }
+
     pub(crate) fn breaker_failure(self) -> bool {
         self.retryable()
             || matches!(
@@ -58,6 +67,8 @@ impl FailureKind {
             | Self::Cancelled => ApiError::UpstreamUnavailable,
             Self::Timeout => ApiError::UpstreamTimeout,
             Self::Internal => ApiError::Internal,
+            Self::Budget => ApiError::BudgetExceeded,
+            Self::Ledger => ApiError::LedgerUnavailable,
             Self::Authentication
             | Self::Capability
             | Self::Malformed

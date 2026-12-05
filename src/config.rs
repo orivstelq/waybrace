@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use thiserror::Error;
 
-use crate::provider::ProviderKind;
+use crate::{pricing::LedgerConfig, provider::ProviderKind};
 
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 const SCHEMA_VERSION: i64 = 1;
@@ -20,11 +20,13 @@ struct Config {
     version: Option<i64>,
     listener: Option<String>,
     gateway: Option<GatewaySettings>,
+    ledger: Option<LedgerConfig>,
 }
 
 pub(crate) struct ValidatedConfig {
     pub(crate) listener: SocketAddr,
     pub(crate) gateway: Option<GatewayConfig>,
+    pub(crate) ledger: Option<LedgerConfig>,
 }
 
 #[derive(Deserialize)]
@@ -34,6 +36,7 @@ struct GatewaySettings {
     targets: Option<BTreeMap<String, TargetSettings>>,
     models: BTreeMap<String, ModelSettings>,
     routing: Option<RoutingPolicy>,
+    #[serde(default)]
     keys: BTreeMap<String, KeySettings>,
     #[serde(default)]
     limits: Limits,
@@ -120,6 +123,7 @@ pub(crate) struct AliasConfig {
 }
 
 pub(crate) struct TargetConfig {
+    pub(crate) name: String,
     pub(crate) kind: ProviderKind,
     pub(crate) endpoint: reqwest::Url,
     pub(crate) credential_env: Option<String>,
@@ -332,6 +336,8 @@ pub(crate) enum ConfigError {
     InvalidTargets,
     #[error("Gateway routing limits or retry delays are out of range or contradictory.")]
     InvalidRouting,
+    #[error("Ledger storage, budget, or route pricing configuration is invalid.")]
+    InvalidLedger,
     #[error("Gateway size or concurrency limits are out of range or contradictory.")]
     InvalidLimits,
     #[error("Gateway timeouts are out of range or contradictory.")]
@@ -363,6 +369,7 @@ impl ConfigError {
             Self::InvalidKeys => "config_invalid_keys",
             Self::InvalidTargets => "config_invalid_targets",
             Self::InvalidRouting => "config_invalid_routing",
+            Self::InvalidLedger => "config_invalid_ledger",
             Self::InvalidLimits => "config_invalid_limits",
             Self::InvalidTimeouts => "config_invalid_timeouts",
         }
@@ -386,7 +393,13 @@ pub(crate) fn read(path: &Path) -> Result<ValidatedConfig, ConfigError> {
     }
 
     let source = std::str::from_utf8(&bytes).map_err(|_| ConfigError::NotUtf8)?;
-    parse(source)
+    let mut config = parse(source)?;
+    if let Some(ledger) = &mut config.ledger
+        && ledger.path.is_relative()
+    {
+        ledger.path = path.parent().unwrap_or(Path::new(".")).join(&ledger.path);
+    }
+    Ok(config)
 }
 
 fn parse(source: &str) -> Result<ValidatedConfig, ConfigError> {
@@ -411,7 +424,19 @@ fn parse(source: &str) -> Result<ValidatedConfig, ConfigError> {
         .gateway
         .map(|settings| settings.validate(listener))
         .transpose()?;
-    Ok(ValidatedConfig { listener, gateway })
+    let ledger = config.ledger;
+    if ledger.as_ref().is_some_and(|ledger| {
+        gateway
+            .as_ref()
+            .is_none_or(|gateway| !ledger.validate(gateway))
+    }) {
+        return Err(ConfigError::InvalidLedger);
+    }
+    Ok(ValidatedConfig {
+        listener,
+        gateway,
+        ledger,
+    })
 }
 
 fn loopback_socket(input: &str) -> Option<SocketAddr> {
@@ -422,7 +447,7 @@ fn loopback_socket(input: &str) -> Option<SocketAddr> {
     .then_some(address)
 }
 
-fn identifier(value: &str, max: usize) -> bool {
+pub(crate) fn identifier(value: &str, max: usize) -> bool {
     !value.is_empty()
         && value.len() <= max
         && value
@@ -477,6 +502,7 @@ impl GatewaySettings {
                     return Err(ConfigError::InvalidCredentialReference);
                 }
                 let config = TargetConfig {
+                    name: "legacy".to_owned(),
                     kind: ProviderKind::OpenAi,
                     endpoint,
                     credential_env: Some(mock.credential_env),
@@ -511,8 +537,12 @@ impl GatewaySettings {
                     if !identifier(&name, 64) {
                         return Err(ConfigError::InvalidTargets);
                     }
-                    let config =
-                        target.validate(listener, self.limits.requests, routing.max_attempts)?;
+                    let config = target.validate(
+                        name.clone(),
+                        listener,
+                        self.limits.requests,
+                        routing.max_attempts,
+                    )?;
                     if !endpoints.insert(config.endpoint.clone()) {
                         return Err(ConfigError::InvalidTargets);
                     }
@@ -548,7 +578,7 @@ impl GatewaySettings {
             models.insert(alias, settings.validate(&target_ids, legacy, self.limits)?);
         }
 
-        if !(1..=64).contains(&self.keys.len()) {
+        if self.keys.len() > 64 {
             return Err(ConfigError::InvalidKeys);
         }
         let mut digests = BTreeSet::new();
@@ -595,6 +625,7 @@ impl GatewaySettings {
 impl TargetSettings {
     fn validate(
         self,
+        name: String,
         listener: SocketAddr,
         global: usize,
         total_attempts: u8,
@@ -620,6 +651,7 @@ impl TargetSettings {
             return Err(ConfigError::InvalidTargets);
         }
         Ok(TargetConfig {
+            name,
             kind: self.kind,
             endpoint,
             credential_env: self.credential_env,
@@ -779,10 +811,11 @@ mod tests {
     #[test]
     fn validates_example_gateway_and_uses_finite_defaults() {
         let parsed = parse(EXAMPLE).unwrap();
+        assert!(parsed.ledger.is_some());
         let gateway = parsed.gateway.unwrap();
         assert_eq!(gateway.targets[0].endpoint.host_str(), Some("127.0.0.1"));
         assert_eq!(gateway.models["demo"].routes[0].model, "mock-text");
-        assert!(gateway.keys["local"].aliases.contains("demo"));
+        assert!(gateway.keys.is_empty());
         assert_eq!(gateway.limits.request_bytes, 64 * 1024);
         assert_eq!(gateway.limits.requests, 16);
         assert_eq!(gateway.timeouts.request, Duration::from_secs(35));
@@ -792,7 +825,7 @@ mod tests {
     fn rejects_bad_key_references_duplicate_digests_and_unknown_fields() {
         let bad_reference = LEGACY.replace("aliases=[\"demo\"]", "aliases=[\"absent\"]");
         let duplicate = format!(
-            "{EXAMPLE}\n[gateway.keys.second]\nsha256 = '{}'\naliases = ['demo']\n",
+            "{LEGACY}\n[gateway.keys.second]\nsha256 = '{}'\naliases = ['demo']\n",
             "0".repeat(64),
         );
         for document in [bad_reference, duplicate] {

@@ -49,7 +49,7 @@ pub(crate) fn payload<'a>(
     }
 }
 
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct Usage {
     input_tokens: Option<u64>,
     pub(crate) output_tokens: Option<u64>,
@@ -58,7 +58,7 @@ pub(crate) struct Usage {
     cache_creation: Option<CacheCreation>,
 }
 
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 struct CacheCreation {
     ephemeral_5m_input_tokens: Option<u64>,
     ephemeral_1h_input_tokens: Option<u64>,
@@ -102,7 +102,7 @@ impl Usage {
         Ok(())
     }
 
-    pub(crate) fn prompt_total(self) -> Option<u64> {
+    fn creation_total(self) -> Option<u64> {
         let breakdown = match self.cache_creation {
             Some(CacheCreation {
                 ephemeral_5m_input_tokens: Some(short),
@@ -110,19 +110,33 @@ impl Usage {
             }) => Some(short.checked_add(long)?),
             _ => None,
         };
-        let creation = match (
+        match (
             self.cache_creation_input_tokens,
             self.cache_creation,
             breakdown,
         ) {
-            (Some(total), _, Some(sum)) if total != sum => return None,
-            (Some(total), _, _) => total,
-            (None, Some(_), sum) => sum?,
-            (None, None, _) => 0,
-        };
+            (Some(total), _, Some(sum)) if total != sum => None,
+            (Some(total), _, _) => Some(total),
+            (None, Some(_), sum) => sum,
+            (None, None, _) => Some(0),
+        }
+    }
+
+    pub(crate) fn prompt_total(self) -> Option<u64> {
         self.input_tokens?
-            .checked_add(creation)?
+            .checked_add(self.creation_total()?)?
             .checked_add(self.cache_read_input_tokens.unwrap_or(0))
+    }
+
+    pub(crate) fn categories(self) -> Option<(u64, u64, u64)> {
+        if self.cache_creation_input_tokens.is_none() && self.cache_creation.is_none() {
+            return None;
+        }
+        Some((
+            self.input_tokens?,
+            self.cache_read_input_tokens?,
+            self.creation_total()?,
+        ))
     }
 }
 
@@ -158,6 +172,18 @@ impl TextBlock {
         }
         self.text.ok_or_else(|| F::Malformed.into())
     }
+}
+
+pub(crate) fn extract_usage(bytes: &[u8]) -> UsageEvidence {
+    #[derive(Deserialize)]
+    struct Envelope {
+        usage: Option<Usage>,
+    }
+    serde_json::from_slice::<Envelope>(bytes)
+        .ok()
+        .and_then(|envelope| envelope.usage)
+        .filter(|usage| *usage != Usage::default())
+        .map_or(UsageEvidence::Unknown, UsageEvidence::Anthropic)
 }
 
 pub(crate) fn complete(bytes: &[u8]) -> Result<Completion, Failure> {
@@ -251,6 +277,13 @@ pub(crate) struct Stream {
 }
 
 impl Stream {
+    pub(crate) fn evidence(&self) -> UsageEvidence {
+        if self.usage == Usage::default() {
+            UsageEvidence::Unknown
+        } else {
+            UsageEvidence::Anthropic(self.usage)
+        }
+    }
     pub(crate) fn event(
         &mut self,
         name: &str,
@@ -310,12 +343,16 @@ impl Stream {
                 None
             }
             (WireEvent::MessageDelta { delta, usage }, Phase::Blocks { active: false, .. }) => {
-                self.usage.update(usage)?;
+                let mut next = self.usage;
+                next.update(usage)?;
+                self.usage = next;
                 self.phase = Phase::Delta(delta.stop_reason.as_deref().map(finish).transpose()?);
                 None
             }
             (WireEvent::MessageDelta { delta, usage }, Phase::Delta(previous)) => {
-                self.usage.update(usage)?;
+                let mut next = self.usage;
+                next.update(usage)?;
+                self.usage = next;
                 if let Some(next) = delta.stop_reason.as_deref().map(finish).transpose()? {
                     if previous.is_some_and(|value| value != next) {
                         return Err(F::Malformed.into());
@@ -327,10 +364,7 @@ impl Stream {
             (WireEvent::MessageStop, Phase::Delta(Some(finish))) => {
                 let finish = *finish;
                 self.phase = Phase::Done;
-                return Ok(Some(StreamEvent::Complete(
-                    finish,
-                    UsageEvidence::Anthropic(self.usage),
-                )));
+                return Ok(Some(StreamEvent::Complete(finish, self.evidence())));
             }
             _ => return Err(F::Malformed.into()),
         };

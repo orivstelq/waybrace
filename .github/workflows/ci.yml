@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+env:
+  SQLX_OFFLINE: "true"
+
 permissions:
   contents: read
 
@@ -16,6 +19,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup show
+      - run: sh scripts/check_sqlx.sh
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked

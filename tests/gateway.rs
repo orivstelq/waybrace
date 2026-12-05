@@ -20,11 +20,21 @@ struct Gateway {
     address: SocketAddr,
     child: Child,
     stdout: BufReader<ChildStdout>,
-    _directory: TempDir,
+    directory: TempDir,
+    anthropic_token: Option<String>,
     gateway_token: String,
     mock_token: String,
     mock: TcpListener,
     client: Client,
+}
+
+fn private_directory() -> TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let template = std::fs::Permissions::from_mode(0o700);
+    tempfile::Builder::new()
+        .permissions(template)
+        .tempdir()
+        .unwrap()
 }
 
 fn token(prefix: &str) -> String {
@@ -63,6 +73,16 @@ fn configuration(address: SocketAddr, upstream: &str, gateway_token: &str) -> St
     )
 }
 
+fn with_zero_ledger(mut configuration: String) -> String {
+    let targets = if configuration.contains("[gateway.mock]") {
+        "['legacy']"
+    } else {
+        "['openai','anthropic','ollama']"
+    };
+    configuration.push_str(&format!("\n[ledger]\npath='ledger.sqlite3'\ninstance_limit_micro=1000000\nkey_limit_micro=1000000\nzero_cost_targets={targets}\n"));
+    configuration
+}
+
 impl Gateway {
     async fn start(settings: &str) -> Self {
         let mock = listener().await;
@@ -85,15 +105,55 @@ impl Gateway {
         let address = address_reservation.local_addr().unwrap();
         let gateway_token = token("wb_dev_");
         let mock_token = token("wb_mock_");
-        let directory = tempfile::tempdir().unwrap();
+        let directory = private_directory();
         let path = directory.path().join("gateway.toml");
-        std::fs::write(&path, configure(address, &gateway_token)).unwrap();
+        let configuration = configure(address, &gateway_token);
+        let configuration = if configuration.contains("[ledger]") {
+            configuration
+        } else {
+            with_zero_ledger(configuration)
+        };
+        std::fs::write(&path, configuration).unwrap();
+        let imported = executable()
+            .args(["keys", "--config"])
+            .arg(&path)
+            .arg("import")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            imported.status.success(),
+            "{}",
+            String::from_utf8_lossy(&imported.stderr)
+        );
+        drop(address_reservation);
+        let (child, stdout) = Self::spawn(&path, address, &mock_token, anthropic_token).await;
+        let client = Client::builder().no_proxy().timeout(WAIT).build().unwrap();
+        Self {
+            address,
+            child,
+            stdout,
+            directory,
+            anthropic_token: anthropic_token.map(str::to_owned),
+            gateway_token,
+            mock_token,
+            mock,
+            client,
+        }
+    }
+
+    async fn spawn(
+        path: &std::path::Path,
+        address: SocketAddr,
+        mock_token: &str,
+        anthropic_token: Option<&str>,
+    ) -> (Child, BufReader<ChildStdout>) {
         let mut command = executable();
         command
             .arg("serve")
             .arg("--config")
-            .arg(&path)
-            .env("WB_TEST_MOCK_TOKEN", &mock_token)
+            .arg(path)
+            .env("WB_TEST_MOCK_TOKEN", mock_token)
             .env("TOKIO_WORKER_THREADS", "2");
         if let Some(token) = anthropic_token {
             command.env("WB_TEST_ANTHROPIC_TOKEN", token);
@@ -105,7 +165,6 @@ impl Gateway {
             command.env(name, &proxy);
         }
         command.env("NO_PROXY", "").env("no_proxy", "");
-        drop(address_reservation);
         let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -119,17 +178,39 @@ impl Gateway {
             .unwrap()
             .unwrap();
         assert_eq!(ready.trim(), format!("Listening on {address}."));
-        let client = Client::builder().no_proxy().timeout(WAIT).build().unwrap();
-        Self {
-            address,
-            child,
-            stdout,
-            _directory: directory,
-            gateway_token,
-            mock_token,
-            mock,
-            client,
-        }
+        (child, stdout)
+    }
+
+    fn config_path(&self) -> std::path::PathBuf {
+        self.directory.path().join("gateway.toml")
+    }
+
+    async fn restart(&mut self) {
+        let (child, stdout) = Self::spawn(
+            &self.config_path(),
+            self.address,
+            &self.mock_token,
+            self.anthropic_token.as_deref(),
+        )
+        .await;
+        self.child = child;
+        self.stdout = stdout;
+    }
+
+    async fn database(&self) -> sqlx::SqliteConnection {
+        use sqlx::ConnectOptions;
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(self.directory.path().join("ledger.sqlite3"))
+            .busy_timeout(Duration::from_secs(2))
+            .connect()
+            .await
+            .unwrap()
+    }
+
+    async fn attempts(&self) -> Vec<AttemptRow> {
+        sqlx::query_as(
+            "SELECT request_id, ordinal, key_id, target, provider, model, state,              reserved_micro, charge_micro, evidence_kind, evidence FROM attempts ORDER BY rowid",
+        ).fetch_all(&mut self.database().await).await.unwrap()
     }
 
     fn chat(&self, input: Value) -> reqwest::RequestBuilder {
@@ -774,6 +855,9 @@ async fn request_slot_survives_headers_and_is_reclaimed_on_disconnect() {
     drop(client);
     assert_socket_closed(&mut upstream).await;
     server.wait_for_capacity().await;
+    let rows = server.attempts().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, "dispatched");
 }
 
 #[tokio::test]
@@ -905,6 +989,10 @@ async fn bounded_shutdown_cancels_an_active_stream_and_captured_output_is_saniti
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(response.chunk().await.is_err());
     assert_socket_closed(&mut upstream).await;
+    let rows = server.attempts().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, "dispatched");
+
     let mut captured = String::new();
     server.stdout.read_to_string(&mut captured).await.unwrap();
     server
@@ -927,7 +1015,7 @@ async fn bounded_shutdown_cancels_an_active_stream_and_captured_output_is_saniti
 
 #[tokio::test]
 async fn static_validation_blocks_external_egress_and_serve_rejects_wrong_mock_secret() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_directory();
     let path = directory.path().join("waybrace.toml");
     let mock = listener().await;
     let gateway_token = token("wb_dev_");
@@ -954,7 +1042,11 @@ async fn static_validation_blocks_external_egress_and_serve_rejects_wrong_mock_s
     let endpoint = format!("http://{}/v1/chat/completions", mock.local_addr().unwrap());
     std::fs::write(
         &path,
-        configuration("127.0.0.1:8080".parse().unwrap(), &endpoint, &gateway_token),
+        with_zero_ledger(configuration(
+            "127.0.0.1:8080".parse().unwrap(),
+            &endpoint,
+            &gateway_token,
+        )),
     )
     .unwrap();
     let check = executable()
@@ -1533,6 +1625,17 @@ async fn m2_disconnect_during_retry_delay_starts_no_retry_or_fallback() {
     let (mut socket, _) = fixture.gateway.upstream().await;
     throttle(&mut socket).await;
     assert_socket_closed(&mut socket).await;
+    timeout(WAIT, async {
+        loop {
+            let rows = fixture.gateway.attempts().await;
+            if rows.len() == 1 && rows[0].state == "uncertain" {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     drop(client);
     assert!(
         timeout(Duration::from_millis(1150), fixture.gateway.mock.accept())
@@ -1540,6 +1643,9 @@ async fn m2_disconnect_during_retry_delay_starts_no_retry_or_fallback() {
             .is_err()
     );
     fixture.no_more().await;
+    let rows = fixture.gateway.attempts().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!((&*rows[0].state, rows[0].ordinal), ("uncertain", 1));
 }
 
 #[tokio::test]
@@ -1785,4 +1891,435 @@ async fn m2_ollama_eof_without_done_fails_committed_stream() {
     sse_end(&mut socket).await;
     assert!(response.chunk().await.is_err());
     fixture.no_more().await;
+}
+
+#[derive(sqlx::FromRow)]
+struct AttemptRow {
+    request_id: String,
+    ordinal: i64,
+    key_id: String,
+    target: String,
+    provider: String,
+    model: String,
+    state: String,
+    reserved_micro: i64,
+    charge_micro: Option<i64>,
+    evidence_kind: String,
+    evidence: Option<String>,
+}
+
+fn priced_legacy(limit: u32) -> String {
+    let mut configuration = format!(
+        "[gateway.limits]\nmax_output_tokens=10\n\
+         [ledger]\npath='ledger.sqlite3'\ninstance_limit_micro={limit}\nkey_limit_micro={limit}\n"
+    );
+    for model in ["mock-a", "mock-z", "mock-restricted"] {
+        writeln!(
+            configuration,
+            "[ledger.pricing.legacy.{model}]\nrevision='test-v1'\ninput_per_million=0\noutput_per_million=1000000\ninput_tokens_per_byte=1\ninput_overhead_tokens=0"
+        ).unwrap();
+    }
+    configuration
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m3_accounted_concurrent_admission_denies_without_dispatch() {
+    let server = Gateway::start(&priced_legacy(10)).await;
+    let first = tokio::spawn(server.chat(chat_input(false)).send());
+    let (mut upstream, _) = server.upstream().await;
+    let rows = server.attempts().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (&*rows[0].state, rows[0].reserved_micro),
+        ("dispatched", 10)
+    );
+    assert_error(
+        server.chat(chat_input(false)).send().await.unwrap(),
+        StatusCode::FORBIDDEN,
+        "budget_exceeded",
+    )
+    .await;
+    server.no_upstream_request().await;
+    send_open(&mut upstream).await;
+    let response = first.await.unwrap().unwrap();
+    let request = request_id(&response);
+    assert_completion(response, "a-chat", "local reply").await;
+    let rows = server.attempts().await;
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(
+        (&*row.request_id, row.ordinal, &*row.key_id),
+        (&*request, 1, "dev")
+    );
+    assert_eq!(
+        (&*row.target, &*row.provider, &*row.model),
+        ("legacy", "openai", "mock-a")
+    );
+    assert_eq!(
+        (&*row.state, row.charge_micro, &*row.evidence_kind),
+        ("settled", Some(3), "reported")
+    );
+}
+
+#[tokio::test]
+async fn m3_retry_and_fallback_have_distinct_durable_attempts_and_native_usage() {
+    let fixture = Routed::start(RoutedOptions {
+        extra: "
+          [ledger]
+          path='ledger.sqlite3'
+          instance_limit_micro=10000
+          key_limit_micro=10000
+          zero_cost_targets=['openai']
+          [ledger.pricing.anthropic.mock-anth]
+          revision='anth-v1'
+          input_per_million=1000000
+          output_per_million=2000000
+          cache_read_per_million=3000000
+          cache_write_per_million=4000000
+          input_tokens_per_byte=1
+          input_overhead_tokens=0
+          [ledger.pricing.ollama.mock-ollama]
+          revision='ollama-v1'
+          input_per_million=1000000
+          output_per_million=2000000
+          input_tokens_per_byte=1
+          input_overhead_tokens=0
+        ",
+        ..Default::default()
+    })
+    .await;
+    let call = fixture.call(routed_input("a-chat", false));
+    for _ in 0..2 {
+        let (mut socket, _) = fixture.gateway.upstream().await;
+        http_reply(
+            &mut socket,
+            "500 Internal Server Error",
+            "application/json",
+            PROVIDER_DIAGNOSTIC.as_bytes(),
+        )
+        .await;
+    }
+    let (mut next, _) = fixture.anth().await;
+    send_anth(&mut next).await;
+    let response = call.await.unwrap().unwrap();
+    let id = request_id(&response);
+    assert_completion(response, "a-chat", "anthropic reply").await;
+
+    let call = fixture.call(routed_input("ollama-only", false));
+    let (mut next, _) = fixture.ollama().await;
+    http_reply(&mut next, "200 OK", "application/json", br#"{"message":{"role":"assistant","content":"ollama reply"},"done":true,"done_reason":"stop","prompt_eval_count":5,"eval_count":4}"#).await;
+    assert_completion(call.await.unwrap().unwrap(), "ollama-only", "ollama reply").await;
+    fixture.no_more().await;
+    let rows = fixture.gateway.attempts().await;
+    assert_eq!(rows.len(), 4);
+    for (index, row) in rows[..3].iter().enumerate() {
+        assert_eq!((&row.request_id, row.ordinal), (&id, (index + 1) as i64));
+    }
+    for row in &rows[..2] {
+        assert_eq!(
+            (&*row.target, &*row.state, row.charge_micro),
+            ("openai", "uncertain", None)
+        );
+    }
+    let evidence: Value = serde_json::from_str(rows[2].evidence.as_deref().unwrap()).unwrap();
+    assert!(evidence.to_string().contains("cache"));
+    assert_eq!(
+        (&*rows[2].provider, rows[2].charge_micro),
+        ("anthropic", Some(41))
+    );
+    assert_eq!(
+        (&*rows[3].provider, rows[3].charge_micro),
+        ("ollama", Some(13))
+    );
+}
+
+#[tokio::test]
+async fn m3_database_failure_before_dispatch_and_after_commit_fails_closed() {
+    let server = Gateway::start(&priced_legacy(10)).await;
+    let mut database = server.database().await;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut database)
+        .await
+        .unwrap();
+    assert_error(
+        server.chat(chat_input(false)).send().await.unwrap(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "ledger_unavailable",
+    )
+    .await;
+    sqlx::query("ROLLBACK")
+        .execute(&mut database)
+        .await
+        .unwrap();
+    assert!(server.attempts().await.is_empty());
+    server.no_upstream_request().await;
+
+    let call = tokio::spawn(server.chat(chat_input(true)).send());
+    let (mut upstream, _) = server.upstream().await;
+    sse_start(&mut upstream).await;
+    wire_chunk(&mut upstream, TEXT).await.unwrap();
+    let mut response = call.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(String::from_utf8_lossy(&response.chunk().await.unwrap().unwrap()).contains("hello"));
+    sqlx::query("CREATE TRIGGER deny_settlement BEFORE UPDATE OF state ON attempts WHEN NEW.state='settled' BEGIN SELECT RAISE(ABORT,'test settlement'); END")
+        .execute(&mut database).await.unwrap();
+    wire_chunk(&mut upstream, b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3,\"total_tokens\":8}}\n\ndata: [DONE]\n\n").await.unwrap();
+    assert!(
+        response.chunk().await.is_err(),
+        "failed settlement emitted a normal downstream frame"
+    );
+    let rows = server.attempts().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (
+            &*rows[0].state,
+            rows[0].reserved_micro,
+            rows[0].charge_micro
+        ),
+        ("dispatched", 10, None)
+    );
+    server.no_upstream_request().await;
+}
+
+#[tokio::test]
+async fn m3_real_gateway_crash_after_dispatch_stream_commit_and_settlement() {
+    for stage in ["dispatch", "stream", "settled"] {
+        let mut server = Gateway::start(&priced_legacy(10)).await;
+        let streaming = stage == "stream";
+        let call = tokio::spawn(server.chat(chat_input(streaming)).send());
+        let (mut upstream, _) = server.upstream().await;
+        let mut response = None;
+        if streaming {
+            sse_start(&mut upstream).await;
+            wire_chunk(&mut upstream, TEXT).await.unwrap();
+            let mut committed = call.await.unwrap().unwrap();
+            assert_eq!(committed.status(), StatusCode::OK);
+            assert!(committed.chunk().await.unwrap().is_some());
+            response = Some(committed);
+        } else if stage == "settled" {
+            send_open(&mut upstream).await;
+            assert_completion(call.await.unwrap().unwrap(), "a-chat", "local reply").await;
+        }
+        let before = server.attempts().await;
+        assert_eq!(before.len(), 1);
+        server.child.kill().await.unwrap();
+        drop(response);
+        drop(upstream);
+        server.restart().await;
+        let after = server.attempts().await;
+        assert_eq!(after.len(), 1);
+        assert_eq!(before[0].request_id, after[0].request_id);
+        assert_eq!(
+            (&*after[0].key_id, &*after[0].provider, &*after[0].model),
+            ("dev", "openai", "mock-a")
+        );
+        if stage == "settled" {
+            assert_eq!(
+                (&*after[0].state, after[0].charge_micro),
+                ("settled", Some(3))
+            );
+        } else {
+            assert_eq!(
+                (&*after[0].state, after[0].reserved_micro),
+                ("uncertain", 10)
+            );
+        }
+        assert_error(
+            server.chat(chat_input(false)).send().await.unwrap(),
+            StatusCode::FORBIDDEN,
+            "budget_exceeded",
+        )
+        .await;
+        server.no_upstream_request().await;
+    }
+}
+
+#[tokio::test]
+async fn m3_provisional_usage_survives_precommit_and_committed_stream_failures() {
+    let fixture = Routed::start(Default::default()).await;
+    let call = fixture.call(routed_input("a-chat", true));
+    let (mut primary, _) = fixture.gateway.upstream().await;
+    sse_start(&mut primary).await;
+    let events = b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3,\"total_tokens\":8}}\n\ndata: {broken}\n\n";
+    wire_chunk(&mut primary, events).await.unwrap();
+    let (mut fallback, _) = fixture.anth().await;
+    sse_start(&mut fallback).await;
+    finish_anth(&mut fallback).await;
+    stream_body(call.await.unwrap().unwrap(), "a-chat").await;
+    let call = fixture.call(routed_input("a-chat", true));
+    let (mut primary, _) = fixture.gateway.upstream().await;
+    sse_start(&mut primary).await;
+    wire_chunk(&mut primary, TEXT).await.unwrap();
+    let mut response = call.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.chunk().await.unwrap().is_some());
+    wire_chunk(&mut primary, events).await.unwrap();
+    assert!(response.chunk().await.is_err());
+    fixture.no_more().await;
+    let rows = fixture.gateway.attempts().await;
+    assert_eq!(rows.len(), 3);
+    for row in [&rows[0], &rows[2]] {
+        assert_eq!(
+            (&*row.target, &*row.state, &*row.evidence_kind),
+            ("openai", "uncertain", "partial")
+        );
+        assert!(
+            row.evidence
+                .as_deref()
+                .unwrap()
+                .contains("\"prompt_tokens\":5")
+        );
+    }
+    assert_eq!(
+        (&*rows[1].target, &*rows[1].state),
+        ("anthropic", "settled")
+    );
+}
+
+#[tokio::test]
+async fn m3_database_and_diagnostics_omit_secrets_and_revocation_blocks_dispatch() {
+    let mut server = Gateway::start(&priced_legacy(30)).await;
+    let call = tokio::spawn(server.chat(chat_input(false)).send());
+    let (mut upstream, _) = server.upstream().await;
+    let reply = upstream_completion(None)
+        .to_string()
+        .replace("local reply", PROVIDER_DIAGNOSTIC);
+    http_reply(
+        &mut upstream,
+        "200 OK",
+        "application/json",
+        reply.as_bytes(),
+    )
+    .await;
+    let response = call.await.unwrap().unwrap();
+    assert!(
+        assert_completion(response, "a-chat", PROVIDER_DIAGNOSTIC)
+            .await
+            .get("usage")
+            .is_none()
+    );
+    let rows = server.attempts().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (
+            &*rows[0].state,
+            rows[0].reserved_micro,
+            &*rows[0].evidence_kind
+        ),
+        ("uncertain", 10, "unknown")
+    );
+    server.terminate().await;
+    assert!(
+        timeout(WAIT, server.child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    let mut captured = Vec::new();
+    server.stdout.read_to_end(&mut captured).await.unwrap();
+    server
+        .child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_end(&mut captured)
+        .await
+        .unwrap();
+    for file in ["ledger.sqlite3", "ledger.sqlite3-wal", "ledger.sqlite3-shm"] {
+        if let Ok(bytes) = std::fs::read(server.directory.path().join(file)) {
+            captured.extend(bytes);
+        }
+    }
+    for sentinel in [
+        TEST_PROMPT,
+        PROVIDER_DIAGNOSTIC,
+        &server.gateway_token,
+        &server.mock_token,
+        "Authorization: Bearer",
+    ] {
+        assert!(
+            !captured
+                .windows(sentinel.len())
+                .any(|window| window == sentinel.as_bytes())
+        );
+    }
+    let revoked = executable()
+        .args(["keys", "--config"])
+        .arg(server.config_path())
+        .args(["revoke", "--id", "dev"])
+        .output()
+        .await
+        .unwrap();
+    assert!(revoked.status.success());
+    // Keep a second active key so serve can start and authenticate requests.
+    let created = executable()
+        .args(["keys", "--config"])
+        .arg(server.config_path())
+        .args(["create", "--id", "replacement", "--alias", "a-chat"])
+        .output()
+        .await
+        .unwrap();
+    assert!(created.status.success());
+    let replacement = String::from_utf8(created.stdout).unwrap();
+    server.restart().await;
+    assert_eq!(
+        server
+            .chat(chat_input(false))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    server.no_upstream_request().await;
+    assert_eq!(
+        server
+            .models()
+            .bearer_auth(replacement.trim())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(server.attempts().await.len(), 1);
+}
+
+#[tokio::test]
+async fn m3_disconnect_while_waiting_for_sqlite_writer_starts_no_network_work() {
+    let settings = priced_legacy(10)
+        .replace("max_output_tokens=10", "max_output_tokens=10\nrequests=1")
+        .replace("[ledger]", "[ledger]\nbusy_ms=1500\noperation_ms=2000");
+    let server = Gateway::start(&settings).await;
+    let mut writer = server.database().await;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut writer)
+        .await
+        .unwrap();
+    let client = raw_chat(&server, false).await;
+    timeout(WAIT, async {
+        loop {
+            let status = server
+                .models()
+                .bearer_auth(&server.gateway_token)
+                .send()
+                .await
+                .unwrap()
+                .status();
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                break;
+            }
+            assert_eq!(status, StatusCode::OK);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(client);
+    server.wait_for_capacity().await;
+    sqlx::query("ROLLBACK").execute(&mut writer).await.unwrap();
+    server.no_upstream_request().await;
+    let rows = server.attempts().await;
+    assert!(rows.len() <= 1 && rows.iter().all(|row| row.state == "reserved"));
 }
