@@ -1778,11 +1778,16 @@ async fn m2_saturated_target_is_skipped_while_stream_retains_it() {
 
 #[tokio::test]
 async fn m2_request_deadline_applies_across_retry_and_prevents_further_dispatch() {
-    let fixture=Routed::start(RoutedOptions{
-        retry_ms:125,max_delay_ms:200,
-        extra:"[gateway.timeouts]\nconnect_ms=40\nupstream_header_ms=240\nfirst_event_ms=240\nidle_ms=240\nattempt_ms=250\nrequest_ms=330",
+    // Leave room for two fsyncs per attempt on CI's filesystem. The
+    // backoff still makes the request deadline earlier than the retry's
+    // header or attempt deadline.
+    let fixture = Routed::start(RoutedOptions {
+        retry_ms: 350,
+        max_delay_ms: 500,
+        extra: "[gateway.timeouts]\nconnect_ms=1000\nupstream_header_ms=1700\nfirst_event_ms=1700\nidle_ms=1700\nattempt_ms=1800\nrequest_ms=1950",
         ..Default::default()
-    }).await;
+    })
+    .await;
     let call = fixture.call(routed_input("a-chat", false));
     let (mut first, _) = fixture.gateway.upstream().await;
     http_reply(
@@ -1804,6 +1809,10 @@ async fn m2_request_deadline_applies_across_retry_and_prevents_further_dispatch(
         ),
     }
     fixture.no_more().await;
+    let rows = fixture.gateway.attempts().await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].request_id, rows[1].request_id);
+    assert_eq!((rows[0].ordinal, rows[1].ordinal), (1, 2));
 }
 
 #[cfg(unix)]
