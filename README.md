@@ -1,16 +1,25 @@
 # Waybrace
 
+<img src="assets/waybrace.svg" alt="Waybrace mark" width="48" height="48">
+
 Routing. Resilience. Control.
 
 Waybrace is a self-hosted LLM gateway with explicit routing, streaming-safe
 failover, durable budget accounting, and deterministic reliability testing.
 
-## Status
+## v0.1.0 release candidate
 
-M4 adds local operational metrics, structured diagnostics, routing inspection,
-offline replay, and a read-only terminal monitor to the accounted gateway.
-OpenAI, Anthropic, and Ollama traffic stays on explicitly configured loopback
-mock endpoints. Optional OTLP export also uses an explicit loopback endpoint. [V1 specification](SPEC.md)
+Waybrace supports OpenAI-compatible text chat, ordered retries and fallback,
+a durable SQLite budget ledger, and a read-only operational interface.
+Local mocks are the default in examples. Official public OpenAI and
+Anthropic HTTPS destinations and local Ollama each use explicit modes.
+Commercial protocol behavior has been tested with mocks and local TLS
+fixtures. Live paid requests remain outside verification.
+[V1 specification](SPEC.md)
+
+Native candidate packaging covers Apple Silicon macOS and Linux x86-64
+with glibc 2.36 or later. The Debian container runs as an unprivileged user.
+[Installation](docs/install.md) [Private release process](docs/release.md)
 
 ## Install from source
 
@@ -35,8 +44,8 @@ waybrace serve --config gateway.toml
 
 The validator accepts a UTF-8 TOML regular file up to 64 KiB. The minimum
 configuration is `version = 1`. The optional `listener` defaults to
-`127.0.0.1:8080`. Use an IPv4 or bracketed IPv6 loopback socket address with a
-nonzero port. Unknown fields, unsupported versions, malformed files, and
+`127.0.0.1:8080`. A private-interface bind requires an explicit trusted TLS
+proxy opt-in. Use a literal address and nonzero port. Unknown fields, unsupported versions, malformed files, and
 unsafe listener values fail validation. Validation reads the local file without
 opening a listener or probing port availability.
 
@@ -73,6 +82,17 @@ Output is uncolored in both modes.
 | 2 | Invalid command-line invocation |
 
 ## Local multi-provider quickstart
+
+Run the full local demonstration with the release binary. Add `--top` from
+an interactive terminal to attach the monitor during the demonstration.
+
+```sh
+cargo build --locked --release
+python3 scripts/release_lab.py demo --top
+```
+
+To start the same gateway and mocks for manual requests, use the following
+steps.
 
 From the repository root, create a private workspace and provision separate
 mock credentials. The key command emits a fresh gateway credential once.
@@ -188,15 +208,16 @@ remains unverified.
 
 `check-config` accepts the M0 minimal file and validates the schema without
 reading secrets. `serve` resolves credentials for every target before
-binding. An M1 `[gateway.mock]` with string model mappings still works as
+binding. Public provider mode and exposure have separate default-off
+controls. [Deployment configuration](docs/configuration.md) An M1 `[gateway.mock]` with string model mappings still works as
 one OpenAI target with one dispatch per request. To enable routing, use
 named targets and route tables as shown in the example. Mixing the two
 formats is a configuration error.
 
 | Setting | Meaning and bounds |
 | --- | --- |
-| `gateway.targets.NAME` | 1–64 targets with unique endpoints. Set `kind` to `openai`, `anthropic`, or `ollama`. Use a literal loopback HTTP IP, nonzero port, and the exact path from the provider table. |
-| Target `credential_env` | Required for OpenAI (`wb_mock_`) and Anthropic (`wb_anthropic_`), each followed by 64 hex digits. Ollama has no credential field. |
+| `gateway.targets.NAME` | 1–64 targets with unique endpoints. Set `kind` to `openai`, `anthropic`, or `ollama`. The default `mock` mode requires a literal loopback HTTP socket and the native path. Use `local_ollama` for an actual local Ollama instance or explicitly enabled `public_https` for an official upstream. |
+| Target `credential_env` | Required for OpenAI and Anthropic. Mock values use the protocol-specific synthetic prefixes. Public values come from separate provider credentials. Ollama has no credential field. |
 | Target `attempts` / `concurrency` | Defaults 1 and the global request cap. Attempt cap 1–8, at most the request attempt cap. Concurrency at most the global request cap. |
 | Target `breaker` | `window` defaults to 10 and accepts 1–128. `threshold` defaults to 5 and must be within the window. `cooldown_ms` defaults to 5,000 and accepts 1–120,000. |
 | `gateway.models.ALIAS` | 1–64 aliases. Set `routes` to 1–16 ordered `{target, model}` entries with distinct targets. Optional `max_input_bytes`, `max_messages`, and `max_output_tokens` default to gateway caps and can lower them. |
@@ -366,7 +387,7 @@ waybrace keys --config "$workdir/gateway.toml" revoke --id local
 Supported reconciliation reasons are `provider-confirmed`,
 `invoice-reviewed`, and `operator-waiver`. Conflicting repeated adjustments
 are rejected. Lists accept an exclusive `--after` cursor and a limit up
-to 200. No unresolved attempts are deleted automatically. Public HTTPS and complete-system stress validation remain release-hardening work.
+to 200. No unresolved attempts are deleted automatically. Live commercial behavior, physical power-loss durability, and exact provider invoices remain unverified.
 [V1 specification](SPEC.md)
 
 ## Local operations
@@ -379,12 +400,29 @@ export requires an explicit local OTLP HTTP/protobuf collector. See the
 command behavior, metric definitions, retention limits and monitor key
 bindings in the [operational contract](docs/operations.md).
 
+## Reliability and benchmarks
+
+```sh
+python3 scripts/release_lab.py scenarios
+python3 scripts/release_lab.py stress
+python3 scripts/release_lab.py benchmark
+```
+
+The harnesses use synthetic data and local provider endpoints. The benchmark
+report records hardware, configuration, measured latencies and observed
+request counts. [Results and reproduction](docs/benchmarks.md)
+
+Waybrace relies on a trusted host, operator-managed provider rates, and
+protected local storage. The operational listener stays loopback-only.
+[Security and deployment](docs/security.md) [Backup and recovery](docs/recovery.md)
+
 ## Development checks
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+cargo test --locked --release
 cargo build --locked --release
 cargo audit
 cargo deny check

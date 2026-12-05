@@ -6,6 +6,7 @@ mod breaker;
 mod chat;
 mod cli;
 mod config;
+mod destination;
 mod downstream;
 mod failure;
 mod ledger;

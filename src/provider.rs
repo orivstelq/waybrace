@@ -5,6 +5,7 @@ use tokio::time::Instant;
 use crate::{
     anthropic,
     chat::{ChatRequest, Role},
+    destination::Mode,
     failure::{Failure, FailureKind as F},
     ollama, openai, sse,
     transport::{BoundedResponse, Destination, Transport},
@@ -56,9 +57,15 @@ impl ProviderKind {
         request: &ChatRequest,
         model: &str,
         cap: u32,
+        mode: Mode,
     ) -> Result<Vec<u8>, Failure> {
         match self {
-            Self::OpenAi => serde_json::to_vec(&openai::payload(request, model, cap)),
+            Self::OpenAi => serde_json::to_vec(&openai::payload(
+                request,
+                model,
+                cap,
+                mode == Mode::PublicHttps,
+            )),
             Self::Anthropic => serde_json::to_vec(&anthropic::payload(request, model, cap)),
             Self::Ollama => serde_json::to_vec(&ollama::payload(request, model, cap)),
         }

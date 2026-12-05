@@ -230,3 +230,29 @@ The monitor attaches to the live interface through one bounded ID or snapshot
 request at a time. The terminal mode guard handles normal exit, recoverable
 errors, and unwinding. An unresponsive gateway leaves the last snapshot
 visible with its age and disconnection status.
+
+## M5 public destination boundary
+
+Validate the raw URI against the official provider authority before using
+the Reqwest resolver. The resolver validates every returned address and
+supplies the connector's actual dial list. A separate DNS preflight would
+leave a second unvalidated lookup. Fresh connections avoid reusing
+resolution across attempts. The OS resolver can finish after a cancelled
+waiter, so a finite worker permit remains attached to the lookup itself.
+Rustls preserves the hostname and normal host trust. Test-only roots and
+socket translations exercise local TLS without opening production exceptions.
+
+Local Ollama keeps literal loopback and a separate credential-free mode.
+Public mode requires a positive input and output price per model. Private
+interface ingress needs a distinct explicit proxy opt-in, with the
+operational listener still loopback-only.
+
+## M5 candidate artifacts
+
+Build Linux with pinned Debian base manifests and distribute the verified
+dynamic binary with its dependency notices. Build macOS on native ARM64.
+Absolute local build paths are remapped for archived binaries. License
+exceptions are scoped to the precisely locked AWS-LC, WebPKI, and trust-root
+packages. Notices include published license files, exact-generation
+upstream workspace texts omitted from some Cargo archives, and native
+library notices. Candidate generation keeps the package private.

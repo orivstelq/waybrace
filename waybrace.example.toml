@@ -103,3 +103,8 @@ cleanup_batch = 32
 # batch = 16
 # timeout_ms = 250
 # sample_every = 1
+
+# Public dispatch and private-interface ingress require separate explicit opt-ins.
+# [deployment]
+# public_providers = true
+# trusted_tls_proxy = true

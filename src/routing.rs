@@ -488,7 +488,7 @@ impl Routing {
                 };
                 let payload = target
                     .kind
-                    .encode(request, &route.model, max_tokens)
+                    .encode(request, &route.model, max_tokens, target.destination.mode)
                     .map_err(|error| error.kind)?;
                 let rate = self
                     .ledger

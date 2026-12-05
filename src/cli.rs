@@ -15,7 +15,7 @@ use tokio::time::Instant;
 
 #[derive(Parser)]
 #[command(version, disable_help_subcommand = true)]
-#[command(about = "Waybrace gateway for explicitly configured local mocks")]
+#[command(about = "Waybrace gateway for explicitly configured LLM providers")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -32,7 +32,7 @@ enum Command {
         #[arg(long, value_enum, default_value = "text")]
         output: Output,
     },
-    /// Run the gateway on the configured loopback listener
+    /// Run the gateway on the configured data-plane listener
     Serve {
         /// Path to the TOML configuration file
         #[arg(long, value_name = "PATH")]
@@ -298,7 +298,11 @@ fn serve(path: &std::path::Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(server::serve(config)) {
+    let result = runtime.block_on(server::serve(config));
+    // Platform DNS calls cannot always be interrupted. Gateway shutdown
+    // has already drained owned work; cap the remaining join of DNS workers.
+    runtime.shutdown_timeout(std::time::Duration::from_millis(250));
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let _ = writeln!(io::stderr(), "{error}");

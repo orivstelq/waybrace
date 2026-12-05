@@ -10,6 +10,7 @@ import re
 import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 
 OPENAI_PATH = "/v1/chat/completions"
@@ -35,6 +36,7 @@ SCENARIOS = {
     "saturation": ["idle", "success"],
     "cancellation": ["idle"],
     "unknown-usage": ["unknown-usage"],
+    "oversized": ["oversized-frame"],
 }
 
 
@@ -108,6 +110,9 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(400, {"error": "invalid mock request"})
             return
 
+        if self.server.count_file is not None:
+            with self.server.plan_lock, self.server.count_file.open("a", encoding="ascii") as count:
+                count.write(f"{self.path}\n")
         streaming = request.get("stream") is True
         model = request.get("model")
         if self.path == self.server.fault_path:
@@ -143,6 +148,9 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, {"choices": [{"index": 0, "message": {
                 "role": "assistant", "content": "mock usage unavailable",
             }, "finish_reason": "stop"}]})
+            return True
+        if fault == "oversized-frame":
+            self.frames("text/event-stream", ["data: " + ("x" * (129 * 1024)) + "\n\n"])
             return True
         if fault in {"malformed-sse", "malformed-ndjson"}:
             ollama = self.path == OLLAMA_PATH
@@ -229,6 +237,7 @@ class Handler(BaseHTTPRequestHandler):
 
 class MockServer(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 64
 
     def get_request(self):
         connection, address = super().get_request()
@@ -247,6 +256,7 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--fault-path", choices=(OPENAI_PATH, ANTHROPIC_PATH, OLLAMA_PATH), default=OPENAI_PATH)
     parser.add_argument("--delay-ms", type=int, default=5500)
+    parser.add_argument("--count-file", type=Path, help="Append accepted protocol paths only")
     parser.add_argument("--plan", action="store_true", help="Print the planned steps without binding")
     args = parser.parse_args()
     if not (0 <= args.seed <= 2**64 - 1 and 1 <= args.delay_ms <= 30_000):
@@ -262,6 +272,7 @@ def main():
     if anthropic is not None and not re.fullmatch(r"wb_anthropic_[0-9a-fA-F]{64}", anthropic):
         parser.exit(1, "Set WAYBRACE_ANTHROPIC_MOCK_TOKEN to a local Anthropic mock credential.\n")
     with MockServer(("127.0.0.1", args.port), Handler) as server:
+        server.count_file = args.count_file
         server.plan = iter(steps)
         server.plan_lock = threading.Lock()
         server.stop = threading.Event()

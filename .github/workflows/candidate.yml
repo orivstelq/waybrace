@@ -1,0 +1,53 @@
+name: Private candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Exact candidate commit SHA on main
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x86-64:
+    if: github.ref == 'refs/heads/main' && github.event.repository.private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CANDIDATE: ${{ inputs.candidate }}
+      SQLX_OFFLINE: "true"
+    steps:
+      - name: Validate candidate input
+        run: |
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          test "$CANDIDATE" = "$GITHUB_SHA"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build pinned Debian runtime
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          docker build --platform linux/amd64 -t waybrace:candidate .
+      - name: Test non-root container with a persistent ledger
+        run: python3 scripts/docker-smoke.py waybrace:candidate host
+      - name: Package and verify Linux candidate
+        run: |
+          set -eu
+          work=$(mktemp -d)
+          container=$(docker create --network none waybrace:candidate)
+          trap 'docker rm "$container" >/dev/null; rm -r "$work"' EXIT
+          docker cp "$container:/usr/local/bin/waybrace" "$work/waybrace"
+          docker cp "$container:/usr/share/doc/waybrace/THIRD_PARTY_NOTICES.txt" "$work/THIRD_PARTY_NOTICES.txt"
+          python3 scripts/package-candidate.py x86_64-unknown-linux-gnu "$work/waybrace" "$work/THIRD_PARTY_NOTICES.txt" dist
+          (cd dist && sha256sum -c ./*.sha256)
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: waybrace-linux-x86_64-${{ github.sha }}
+          path: |
+            dist/waybrace-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+            dist/waybrace-v0.1.0-x86_64-unknown-linux-gnu.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7

@@ -33,33 +33,31 @@ destination changes after resolution, and interrupted upstream calls. Host
 compromise and a provider's internal processing are outside the gateway's
 security boundary.
 
-Default the data listener to loopback. An operator exposing V1 off-host
-explicitly opts in and places it behind a TLS reverse proxy or equivalent
-trusted transport. Gateway authentication remains enabled behind the proxy.
+Default the data listener to loopback. Off-host serving requires explicit
+`deployment.trusted_tls_proxy` consent and a literal private IPv4 or
+unique-local IPv6 interface address. Restrict that interface to a trusted
+TLS reverse proxy with network rules. Gateway authentication remains enabled behind the proxy.
 Do not infer identity from forwarded headers. Keep metrics and administrative
 access local and separately authorized. Run with a dedicated OS identity and
 restrict access to configuration, environment secrets, database, and backups.
 
-### Development egress gate
+### Provider destination policy
 
-The executable dispatches only to explicitly configured local mocks. M3
-requires durable admission for these mocks. Public dispatch also requires a
-validated public HTTPS connector and release security review. OpenAI uses `/v1/chat/completions`,
-Anthropic uses `/v1/messages`, and Ollama uses `/api/chat`. Each endpoint uses
-a literal loopback IP and an explicit HTTP port. Reject DNS names,
-non-loopback addresses, HTTPS, userinfo, URL suffixes, and the gateway's own
-listener. Resolve protocol-specific synthetic credentials before binding for
-OpenAI and Anthropic. Ollama uses no credential. Never forward gateway
-credentials. The configured loopback service remains within the operator's
-trust boundary.
+The executable defaults to explicitly configured loopback protocol mocks.
+An explicit local Ollama mode accepts only a literal loopback socket at
+`/api/chat` and uses no provider credential. Native mock paths and synthetic
+credential checks are retained for existing configurations.
 
-Public HTTPS will require an approved origin, validation of every candidate
-address, and a connector that dials only an approved address selected from the
-validated resolution. Preserve the configured host in the HTTP authority and
-TLS SNI and keep normal certificate validation. Repeat validation on new
-resolution and prevent reuse across incompatible destination policies. Keep
-redirects disabled and bypass ambient proxies. Socket tests exercise the
-literal-IP path. Public HTTPS connector enforcement remains pending.
+Official OpenAI and Anthropic HTTPS targets require the explicit public
+provider opt-in, exact canonical origins and native paths, positive
+configured pricing, and the mandatory durable ledger. The connector uses
+its own validated DNS lookup results, preserving the official hostname in
+HTTP Host and for TLS SNI and verification. It rejects mixed or special-use
+answers, never re-resolves at a different layer, and refreshes resolution
+on each new connection. It disables redirects, proxies, implicit retries,
+and idle connection reuse. The transport rejects compressed upstream
+responses. Use documented text-capable models and supply accurate pricing.
+[Connection and security policy](docs/security.md)
 
 ## Client API
 
@@ -347,8 +345,9 @@ active persistent key. Optional per-key budget overrides use stable IDs.
 M1/M2 static digests require explicit offline import. Static checking does
 not open or modify a database. A restart applies configuration changes.
 M4 adds opt-in telemetry, a separately validated operational listener, and
-bounded operational retention. Financial retention and public HTTPS remain
-release-hardening concerns. [Operational contract](docs/operations.md)
+bounded operational retention. M5 adds explicit official HTTPS egress and
+a private-interface deployment policy. Financial records remain outside
+automatic retention. [Operational contract](docs/operations.md)
 
 ## CLI and TUI
 
@@ -396,9 +395,11 @@ environment proxy settings or accept client-supplied outbound headers.
 | WB-INV-007 | Circuit breaker recovery probes remain bounded under concurrency. | M2 implemented | Threaded and socket tests admit exactly one probe and show that stale outcomes cannot overwrite recovered state. |
 | WB-INV-008 | Cancellation has a defined upstream cancellation, cleanup, and usage reconciliation path. | M3 implemented for local ledger | Socket teardown drops local upstream work. A committed marker retains exposure across cancellation and restart until settlement or offline reconciliation. Provider-side cancellation and exact billing remain unverified. |
 | WB-INV-009 | Identical recorded decision inputs, policy, logical clock inputs, and seed yield identical replay decisions. | M4 implemented for request-local policy | Tests verify repeated output, divergence, invalid records, retry, fallback, unavailable targets, an admission race and deadline. Global concurrent scheduling is excluded. |
-| WB-INV-010 | A client cannot choose arbitrary upstream URLs. | M2 loopback policy implemented | Tests cover native paths, rejected external destinations and overrides, redirects, proxy bypass, and protocol-specific credentials. Public HTTPS enforcement is pending. |
+| WB-INV-010 | A client cannot choose arbitrary upstream URLs. | M5 local and public destination policy verified | TLS socket tests prove approved dialing and preserved SNI, reject a mixed rebinding result, wrong hostname, untrusted certificates, redirects and ambient proxy use. Live provider traffic is outside validation. |
 | WB-INV-011 | Operational monitoring cannot mutate gateway state. | M4 implemented | Socket tests isolate listeners and reject unauthorized access, mutation methods and arbitrary query input. Reading goes through a bounded SQLite read-only connection pool. |
-| WB-INV-012 | Queues, buffers, retries, request bodies, and relevant concurrency have explicit bounds. | Partial | Tests cover transport and ledger bounds plus operational queue drops, retention, bounded replay, and export deadlines. Complete-system stress testing remains M5. |
+| WB-INV-012 | Queues, buffers, retries, request bodies, and relevant concurrency have explicit bounds. | M5 bounded under synthetic system tests | Local fault and stress harnesses check observed sends, budgets, pressure and cleanup. Socket tests exercise downstream backpressure. Production capacity is workload-dependent. |
+
+See [candidate invariant evidence](docs/invariants.md) for the implementation locations, executed tests, and limitations.
 
 ## Milestone acceptance
 

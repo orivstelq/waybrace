@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     config::{GatewayConfig, identifier},
+    destination::Mode,
     provider::{ProviderKind, UsageEvidence},
 };
 
@@ -83,10 +84,13 @@ impl LedgerConfig {
             for route in &alias.routes {
                 let target = &gateway.targets[route.target.0];
                 referenced.insert((target.name.as_str(), route.model.as_str()));
-                if self
-                    .card(&target.name, &route.model)
-                    .is_none_or(|card| !card.valid(target.kind))
-                {
+                if self.card(&target.name, &route.model).is_none_or(|card| {
+                    !card.valid(target.kind)
+                        || target.mode == Mode::PublicHttps
+                            && (card.input_per_million <= 0
+                                || card.output_per_million <= 0
+                                || self.zero_cost_targets.contains(&target.name))
+                }) {
                     return false;
                 }
             }

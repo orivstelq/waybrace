@@ -119,11 +119,9 @@ impl Settings {
             loopback_socket(&addr.to_string()).is_some()
                 && addr != data
                 && gateway.is_none_or(|g| {
-                    g.targets.iter().all(|t| {
-                        t.endpoint
-                            .socket_addrs(|| None)
-                            .is_ok_and(|targets| !targets.contains(&addr))
-                    })
+                    g.targets
+                        .iter()
+                        .all(|t| crate::destination::literal_socket(&t.endpoint) != Some(addr))
                 })
         };
         self.operations.as_ref().is_none_or(|ops| {

@@ -9,7 +9,7 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::{
-    operations::config::Settings as TelemetrySettings, pricing::LedgerConfig,
+    destination::Mode, operations::config::Settings as TelemetrySettings, pricing::LedgerConfig,
     provider::ProviderKind,
 };
 
@@ -26,6 +26,8 @@ struct Config {
     ledger: Option<LedgerConfig>,
     #[serde(default)]
     telemetry: TelemetrySettings,
+    #[serde(default)]
+    deployment: Deployment,
 }
 
 pub(crate) struct ValidatedConfig {
@@ -33,6 +35,13 @@ pub(crate) struct ValidatedConfig {
     pub(crate) gateway: Option<GatewayConfig>,
     pub(crate) ledger: Option<LedgerConfig>,
     pub(crate) telemetry: TelemetrySettings,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Deployment {
+    trusted_tls_proxy: bool,
+    public_providers: bool,
 }
 
 #[derive(Deserialize)]
@@ -77,6 +86,8 @@ fn default_key_rate() -> u32 {
 #[serde(deny_unknown_fields)]
 struct TargetSettings {
     kind: ProviderKind,
+    #[serde(default)]
+    mode: Mode,
     endpoint: String,
     credential_env: Option<String>,
     #[serde(default = "one_attempt")]
@@ -129,6 +140,7 @@ pub(crate) struct AliasConfig {
 }
 
 pub(crate) struct TargetConfig {
+    pub(crate) mode: Mode,
     pub(crate) name: String,
     pub(crate) kind: ProviderKind,
     pub(crate) endpoint: reqwest::Url,
@@ -327,6 +339,10 @@ pub(crate) enum ConfigError {
     #[error("Listener must be a loopback IP socket address with a nonzero port.")]
     InvalidListener,
     #[error(
+        "Use a literal private or loopback listener and a nonzero port with the trusted TLS proxy policy."
+    )]
+    InvalidProxyListener,
+    #[error(
         "Mock endpoint must be a distinct literal loopback HTTP socket at /v1/chat/completions."
     )]
     InvalidMockEndpoint,
@@ -370,7 +386,7 @@ impl ConfigError {
             Self::InvalidDocument { .. } => "config_invalid_document",
             Self::MissingVersion => "config_missing_version",
             Self::UnsupportedVersion => "config_unsupported_version",
-            Self::InvalidListener => "config_invalid_listener",
+            Self::InvalidListener | Self::InvalidProxyListener => "config_invalid_listener",
             Self::InvalidMockEndpoint => "config_invalid_mock_endpoint",
             Self::InvalidCredentialReference => "config_invalid_credential_reference",
             Self::InvalidModels => "config_invalid_models",
@@ -427,13 +443,24 @@ fn parse(source: &str) -> Result<ValidatedConfig, ConfigError> {
         .listener
         .as_deref()
         .map_or(Ok(DEFAULT_LISTENER), |input| {
-            loopback_socket(input).ok_or(ConfigError::InvalidListener)
+            if config.deployment.trusted_tls_proxy {
+                proxy_listener(input).ok_or(ConfigError::InvalidProxyListener)
+            } else {
+                loopback_socket(input).ok_or(ConfigError::InvalidListener)
+            }
         })?;
     let gateway = config
         .gateway
-        .map(|settings| settings.validate(listener))
+        .map(|settings| settings.validate(listener, config.deployment.public_providers))
         .transpose()?;
     let ledger = config.ledger;
+    if ledger.is_none()
+        && gateway
+            .as_ref()
+            .is_some_and(|g| g.targets.iter().any(|t| t.mode == Mode::PublicHttps))
+    {
+        return Err(ConfigError::InvalidLedger);
+    }
     if ledger.as_ref().is_some_and(|ledger| {
         gateway
             .as_ref()
@@ -460,6 +487,21 @@ pub(crate) fn loopback_socket(input: &str) -> Option<SocketAddr> {
     .then_some(address)
 }
 
+fn proxy_listener(input: &str) -> Option<SocketAddr> {
+    let address: SocketAddr = input.parse().ok()?;
+    let ip = address.ip();
+    let usable = match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
+    };
+    (usable
+        && address.port() != 0
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !matches!(address, SocketAddr::V6(v6) if v6.scope_id() != 0))
+    .then_some(address)
+}
+
 pub(crate) fn identifier(value: &str, max: usize) -> bool {
     !value.is_empty()
         && value.len() <= max
@@ -482,16 +524,6 @@ pub(crate) fn decode_hex_32(input: &str) -> Option<[u8; 32]> {
     Some(result)
 }
 
-fn mock_endpoint(input: &str, kind: ProviderKind, listener: SocketAddr) -> Option<reqwest::Url> {
-    let path = kind.path();
-    let address = input
-        .strip_prefix("http://")?
-        .strip_suffix(path)
-        .and_then(loopback_socket)
-        .filter(|&address| address != listener)?;
-    reqwest::Url::parse(&format!("http://{address}{path}")).ok()
-}
-
 pub(crate) fn env_name(env: &str) -> bool {
     env.len() <= 128
         && env
@@ -504,17 +536,23 @@ pub(crate) fn env_name(env: &str) -> bool {
 }
 
 impl GatewaySettings {
-    fn validate(self, listener: SocketAddr) -> Result<GatewayConfig, ConfigError> {
+    fn validate(
+        self,
+        listener: SocketAddr,
+        allow_public: bool,
+    ) -> Result<GatewayConfig, ConfigError> {
         self.limits.validate()?;
         self.timeouts.validate()?;
         let (targets, target_ids, routing, legacy) = match (self.mock, self.targets, self.routing) {
             (Some(mock), None, None) => {
-                let endpoint = mock_endpoint(&mock.endpoint, ProviderKind::OpenAi, listener)
+                let endpoint = Mode::Mock
+                    .endpoint(&mock.endpoint, ProviderKind::OpenAi, listener)
                     .ok_or(ConfigError::InvalidMockEndpoint)?;
                 if !env_name(&mock.credential_env) {
                     return Err(ConfigError::InvalidCredentialReference);
                 }
                 let config = TargetConfig {
+                    mode: Mode::Mock,
                     name: "legacy".to_owned(),
                     kind: ProviderKind::OpenAi,
                     endpoint,
@@ -550,6 +588,9 @@ impl GatewaySettings {
                     if !identifier(&name, 64) {
                         return Err(ConfigError::InvalidTargets);
                     }
+                    if target.mode == Mode::PublicHttps && !allow_public {
+                        return Err(ConfigError::InvalidTargets);
+                    }
                     let config = target.validate(
                         name.clone(),
                         listener,
@@ -567,6 +608,14 @@ impl GatewaySettings {
             _ => return Err(ConfigError::InvalidTargets),
         };
 
+        if targets.iter().any(|public| {
+            public.mode == Mode::PublicHttps
+                && targets.iter().any(|local| {
+                    local.mode == Mode::Mock && public.credential_env == local.credential_env
+                })
+        }) {
+            return Err(ConfigError::InvalidCredentialReference);
+        }
         if !(1..=64).contains(&self.models.len()) {
             return Err(ConfigError::InvalidModels);
         }
@@ -643,7 +692,9 @@ impl TargetSettings {
         global: usize,
         total_attempts: u8,
     ) -> Result<TargetConfig, ConfigError> {
-        let endpoint = mock_endpoint(&self.endpoint, self.kind, listener)
+        let endpoint = self
+            .mode
+            .endpoint(&self.endpoint, self.kind, listener)
             .ok_or(ConfigError::InvalidTargets)?;
         match (
             self.kind.credential_prefix(),
@@ -664,6 +715,7 @@ impl TargetSettings {
             return Err(ConfigError::InvalidTargets);
         }
         Ok(TargetConfig {
+            mode: self.mode,
             name,
             kind: self.kind,
             endpoint,
@@ -946,5 +998,106 @@ mod tests {
             parse(&EXAMPLE.replace("max_delay_ms = 1000", "max_delay_ms = 2")),
             Err(ConfigError::InvalidRouting)
         ));
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    const EXAMPLE: &str = include_str!("../waybrace.example.toml");
+
+    fn public() -> String {
+        EXAMPLE.replace(
+            "endpoint = \"http://127.0.0.1:18081/v1/chat/completions\"",
+            "mode = \"public_https\"\nendpoint = \"https://api.openai.com/v1/chat/completions\"",
+        )
+    }
+
+    #[test]
+    fn public_configuration_requires_opt_in_and_accounted_positive_pricing() {
+        assert!(matches!(parse(&public()), Err(ConfigError::InvalidTargets)));
+        let public = format!("{}\n[deployment]\npublic_providers=true\n", public());
+        let config = parse(&public).unwrap();
+        assert!(config.ledger.is_some());
+        assert!(matches!(
+            config
+                .gateway
+                .unwrap()
+                .targets
+                .iter()
+                .find(|target| target.kind == ProviderKind::OpenAi)
+                .unwrap()
+                .mode,
+            Mode::PublicHttps
+        ));
+        let (gateway, _) = public.split_once("[ledger]").unwrap();
+        let without_ledger = format!("{gateway}\n[deployment]\npublic_providers=true");
+        assert!(matches!(
+            parse(&without_ledger),
+            Err(ConfigError::InvalidLedger)
+        ));
+        assert!(matches!(
+            parse(&public.replace("output_per_million = 2000000", "output_per_million = 0")),
+            Err(ConfigError::InvalidLedger)
+        ));
+        for endpoint in [
+            "http://api.openai.com/v1/chat/completions",
+            "https://api.openai.com:444/v1/chat/completions",
+            "https://api.openai.com.example/v1/chat/completions",
+            "https://api.openai.com./v1/chat/completions",
+            "https://API.OPENAI.COM/v1/chat/completions",
+            "https://user@api.openai.com/v1/chat/completions",
+            "https://127.0.0.1/v1/chat/completions",
+            "https://api.openai.com/v1/responses",
+            "https://api.openai.com/v1/chat/completions?x=1",
+            "https://api.openai.com/v1/chat/completions#x",
+            "https://api.openai.com/v1/chat/../chat/completions",
+        ] {
+            let invalid = public.replace("https://api.openai.com/v1/chat/completions", endpoint);
+            assert!(
+                matches!(parse(&invalid), Err(ConfigError::InvalidTargets)),
+                "{endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn off_host_bind_requires_explicit_proxy_policy_and_ollama_stays_local() {
+        assert!(parse("version=1\nlistener='192.168.5.7:8080'").is_err());
+        assert!(
+            parse("version=1\nlistener='192.168.5.7:8080'\n[deployment]\ntrusted_tls_proxy=true")
+                .is_ok()
+        );
+        for address in [
+            "0.0.0.0:8080",
+            "203.0.113.2:8080",
+            "[::]:8080",
+            "[::ffff:127.0.0.1]:8080",
+            "224.1.2.3:8080",
+        ] {
+            assert!(
+                parse(&format!(
+                    "version=1\nlistener='{address}'\n[deployment]\ntrusted_tls_proxy=true"
+                ))
+                .is_err()
+            );
+        }
+        let local = EXAMPLE.replace(
+            "kind = \"ollama\"",
+            "kind = \"ollama\"\nmode = \"local_ollama\"",
+        );
+        assert!(parse(&local).is_ok());
+        assert!(
+            parse(&local.replace("127.0.0.1:18081/api/chat", "192.168.1.2:18081/api/chat"))
+                .is_err()
+        );
+        assert!(
+            parse(&local.replace(
+                "mode = \"local_ollama\"",
+                "mode = \"local_ollama\"\ncredential_env='OLLAMA_TOKEN'"
+            ))
+            .is_err()
+        );
     }
 }

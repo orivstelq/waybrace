@@ -12,3 +12,5 @@
 *.sqlite3
 *.sqlite3-*
 *.waybrace-lock
+/dist/
+__pycache__/

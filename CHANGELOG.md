@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## v0.1.0 release candidate
+
+- Added opt-in official HTTPS transport with connection-time DNS filtering,
+  Rustls verification, and distinct public and mock credential policies.
+- Added explicit local Ollama mode and a trusted-proxy policy for private
+  interfaces.
+- Added release packaging, pinned container builds, historical migration
+  checks, synthetic stress and benchmark procedures, and operator guidance.
 
 - Added structured diagnostics, bounded Prometheus metrics, and optional
   loopback OTLP HTTP trace export.

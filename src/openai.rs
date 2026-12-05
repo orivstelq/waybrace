@@ -12,7 +12,10 @@ struct ChatPayload<'a> {
     model: &'a str,
     messages: &'a [Message],
     stream: bool,
-    max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<StreamOptions>,
 }
@@ -26,12 +29,14 @@ pub(crate) fn payload<'a>(
     request: &'a ChatRequest,
     model: &'a str,
     max_tokens: u32,
+    public: bool,
 ) -> impl Serialize + 'a {
     ChatPayload {
         model,
         messages: &request.messages,
         stream: request.stream,
-        max_tokens,
+        max_tokens: (!public).then_some(max_tokens),
+        max_completion_tokens: public.then_some(max_tokens),
         stream_options: request.stream.then_some(StreamOptions {
             include_usage: true,
         }),
@@ -248,5 +253,26 @@ mod tests {
             .and_then(NativeUsage::downstream)
             .is_some()
         );
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    #[test]
+    fn public_chat_payload_uses_the_documented_completion_budget() {
+        let request: ChatRequest = serde_json::from_value(serde_json::json!({
+            "model":"chat","stream":true,"messages":[{"role":"user","content":"fixture"}]
+        }))
+        .unwrap();
+        let body = serde_json::to_value(payload(&request, "upstream-model", 25, true)).unwrap();
+        assert_eq!(body["model"], "upstream-model");
+        assert_eq!(body["max_completion_tokens"], 25);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        assert!(body.get("max_tokens").is_none());
+        let mock = serde_json::to_value(payload(&request, "mock", 25, false)).unwrap();
+        assert_eq!(mock["max_tokens"], 25);
+        assert!(mock.get("max_completion_tokens").is_none());
     }
 }

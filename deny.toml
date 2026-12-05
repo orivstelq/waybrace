@@ -9,7 +9,14 @@ wildcards = "deny"
 [licenses]
 allow = ["Apache-2.0", "BSD-3-Clause", "MIT", "Unicode-3.0"]
 confidence-threshold = 0.93
-exceptions = [{ allow = ["Zlib"], name = "foldhash", version = "=0.2.0" }]
+exceptions = [
+    { allow = ["Zlib"], name = "foldhash", version = "=0.2.0" },
+    { allow = ["ISC"], name = "aws-lc-rs", version = "=1.19.0" },
+    { allow = ["ISC", "MIT-0"], name = "aws-lc-sys", version = "=0.47.0" },
+    { allow = ["ISC"], name = "rustls-webpki", version = "=0.103.17" },
+    { allow = ["ISC"], name = "untrusted", version = "=0.9.0" },
+    { allow = ["CDLA-Permissive-2.0"], name = "webpki-root-certs", version = "=1.0.12" },
+]
 
 [sources]
 unknown-registry = "deny"
