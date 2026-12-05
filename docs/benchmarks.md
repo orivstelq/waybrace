@@ -67,6 +67,12 @@ observed 193 failed telemetry exports, 52 export queue drops, four log
 queue drops, and seven operational storage drops. Counts can vary under
 different scheduling.
 
+An extended run with `stress --samples 2000 --workers 32` recorded 48
+HTTP 200 responses, 1,782 global capacity denials, four per-key capacity
+denials, 26 rate denials, and 140 budget denials. It received 53 mock
+requests against 53 durable markers, including five uncertain attempts
+and one dispatched attempt. The budget retained 1,222 microdollars.
+
 An additional shutdown test stopped the gateway with a committed stream
 active. The client stream ended, and the single dispatch remained
 attributable in the ledger. The 19 fault scenarios made 29 mock

@@ -21,6 +21,16 @@ def snapshot(directory):
                           for table in tables}
 
 
+def wait_for_record(fixture, request_id):
+    assert request_id is not None
+    deadline = time.monotonic() + WAIT
+    while time.monotonic() < deadline:
+        if any(record["request_id"] == request_id for record in fixture.snapshot()["recent"]):
+            return
+        time.sleep(.015)
+    raise AssertionError("Historical request did not persist before the fixture deadline")
+
+
 def verify(old, new, milestone):
     with tempfile.TemporaryDirectory(prefix="waybrace-upgrade-") as temporary:
         directory=Path(temporary)
@@ -30,13 +40,12 @@ def verify(old, new, milestone):
         try:
             fixture.start()
             success=fixture.chat()
+            if milestone=="M4":
+                wait_for_record(fixture, success.request_id)
             fallback=fixture.chat("fallback-demo")
             assert (success.status,fallback.status)==(200,200)
             if milestone=="M4":
-                deadline=time.monotonic()+WAIT
-                while not fixture.snapshot()["recent"]:
-                    assert time.monotonic()<deadline
-                    time.sleep(.015)
+                wait_for_record(fixture, fallback.request_id)
             fixture.stop_gateway()
             revoked=fixture.command("keys","create","--id","revoked","--alias","demo").decode().strip()
             fixture.command("keys","revoke","--id","revoked")
